@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+"""hafiza - per-project memory for Claude Code.
+
+One file, standard library only. Used two ways:
+
+  hafiza.py install|uninstall|check|rules [--project DIR]   run by the /hafiza skills
+  hafiza.py hook session-start|prompt|post-tool|stop        run by Claude Code hooks (JSON on stdin)
+
+Nothing here is project specific. A project opts in by running `install`, which
+creates <project>/hafiza/ and registers the hooks in <project>/.claude/settings.local.json.
+Projects that never ran it are not touched.
+
+Hooks fail open: any error exits 0, so a bug here can never block a session.
+"""
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+MEM = "hafiza"
+RECORDS = "kayitlar"
+ARCHIVE = "arsiv"
+STATE_DIR = ".state"
+SETTINGS = Path(".claude") / "settings.local.json"
+ALLOW_RULE = f"Edit(/{MEM}/**)"
+EDIT_TOOLS = "Edit|Write|NotebookEdit"
+
+RECORD_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_([a-z0-9]+(?:-[a-z0-9]+)*)\.md$")
+REQUIRED_SECTIONS = ["Goal", "Done", "Dead ends", "Left as", "Next"]
+TAG_RE = re.compile(r"\[(ran|user|assumed)\]")
+HOOK_OUTPUT_LIMIT = 9500  # Claude Code truncates hook output above 10,000 characters
+
+DEFAULTS = {
+    "active_token_budget": 10000,   # records above this move to arsiv/, oldest first
+    "chars_per_token": 4,           # estimate; notes are English
+    "record_max_chars": 2500,
+    "state_max_chars": 3000,
+    "remind_after_prompts": 8,      # nudge when this many prompts pass with no memory write
+}
+
+STATE_TEMPLATE = """# State
+<!-- Current snapshot of the project. Edit only the section that changed; do not rewrite the file. -->
+
+## What this project is
+
+## Where things stand
+
+## In progress / next
+
+## Open problems
+
+## Other files
+"""
+
+DECISIONS_TEMPLATE = """# Decisions
+<!-- Newest at the bottom. One block per decision:
+
+## YYYY-MM-DD - short title
+Decision: ...
+Why: ...
+Rejected: the alternative that was considered, and why not.
+
+A replaced decision is not deleted: add "Superseded by: <title>" under it. -->
+"""
+
+PREFERENCES_TEMPLATE = """# Preferences
+<!-- How the user wants things done in this project. One line each, with the date it was said. -->
+"""
+
+
+# ---------------------------------------------------------------- small helpers
+
+def out(text):
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+
+
+def write_atomic(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def load_json(path, default):
+    try:
+        data = json.loads(read_text(path))
+        return data if isinstance(data, type(default)) else default
+    except ValueError:
+        return default
+
+
+def config(mem):
+    cfg = dict(DEFAULTS)
+    for key, value in load_json(mem / "config.json", {}).items():
+        if key in DEFAULTS and isinstance(value, (int, float)) and value > 0:
+            cfg[key] = value
+    return cfg
+
+
+def today():
+    return dt.date.today()
+
+
+def strip_comments(text):
+    return re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()
+
+
+def has_content(text):
+    """True when a memory file holds more than its headings."""
+    return any(line.strip() and not line.startswith("#") for line in strip_comments(text).splitlines())
+
+
+class Lock:
+    """Directory lock; gives up and proceeds unlocked instead of hanging a hook."""
+
+    def __init__(self, target):
+        self.dir = Path(f"{target}.lock")
+
+    def __enter__(self):
+        for _ in range(100):
+            try:
+                self.dir.parent.mkdir(parents=True, exist_ok=True)
+                self.dir.mkdir()
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.dir.stat().st_mtime > 5:
+                        self.dir.rmdir()
+                        continue
+                except OSError:
+                    pass
+                time.sleep(0.02)
+            except OSError:
+                break
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.dir.rmdir()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- records
+
+def records(mem):
+    """Active records as (date, topic, path), oldest first."""
+    found = []
+    folder = mem / RECORDS
+    if folder.is_dir():
+        for path in folder.iterdir():
+            match = RECORD_RE.match(path.name)
+            if match and path.is_file():
+                found.append((match.group(1), match.group(2), path))
+    return sorted(found, key=lambda r: (r[0], r[2].name))
+
+
+def summary_of(text):
+    for line in text.splitlines()[:8]:
+        if line.lower().startswith("summary:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def validate_record(path, text, cfg, fresh=False, project=None):
+    problems = []
+    if project:
+        root = str(project).lower()
+        if any(form in text.lower() for form in (root.replace("\\", "/"), root.replace("/", "\\"))):
+            problems.append("contains the absolute path of the project; write paths relative to the project root")
+    match = RECORD_RE.match(path.name)
+    if not match:
+        problems.append(
+            f"file name must be YYYY-MM-DD_topic-slug.md (lowercase letters, digits, hyphens), got {path.name!r}")
+    else:
+        try:
+            date = dt.date.fromisoformat(match.group(1))
+        except ValueError:
+            date = None
+            problems.append(f"{match.group(1)} is not a real date")
+        if date and date > today() + dt.timedelta(days=1):
+            problems.append(f"date {date} is in the future; today is {today()}")
+        # A record created just now must carry a current date. Creation time is
+        # only available on Windows and macOS; elsewhere this check is skipped.
+        born = getattr(path.stat(), "st_birthtime", None) if path.exists() else None
+        if fresh and date and born and time.time() - born < 300 and date < today() - dt.timedelta(days=1):
+            problems.append(f"new record is dated {date} but today is {today()}")
+    if not text.lstrip().startswith("# "):
+        problems.append("first line must be a '# ' title")
+    summary = summary_of(text)
+    if not summary:
+        problems.append("missing 'summary: <one line>' directly under the title")
+    elif len(summary) > 200:
+        problems.append(f"summary is {len(summary)} chars; keep it under 200")
+    headings = {h.strip().lower() for h in re.findall(r"^##\s+(.+?)\s*$", text, flags=re.M)}
+    missing = [s for s in REQUIRED_SECTIONS if s.lower() not in headings]
+    if missing:
+        problems.append("missing sections: " + ", ".join(f"'## {s}'" for s in missing)
+                        + " (write 'None.' under one that does not apply)")
+    if not TAG_RE.search(text):
+        problems.append("no source tag; mark claims as [ran], [user] or [assumed]")
+    if len(text) > cfg["record_max_chars"]:
+        problems.append(f"record is {len(text)} chars; limit is {cfg['record_max_chars']}")
+    return problems
+
+
+def archive_pass(mem, cfg):
+    """Move the oldest records to arsiv/ until the active set fits the token budget.
+
+    The newest record of each topic always stays. Files are moved untouched.
+    Returns (moved names, estimated active tokens, still over budget).
+    """
+    recs = records(mem)
+    sizes = {path: len(read_text(path)) for _, _, path in recs}
+    total = sum(sizes.values())
+    budget = cfg["active_token_budget"] * cfg["chars_per_token"]
+    newest = {}
+    for date, topic, path in recs:
+        newest[topic] = path
+    moved = []
+    for date, topic, path in recs:
+        if total <= budget:
+            break
+        if newest[topic] == path:
+            continue
+        dest_dir = mem / ARCHIVE / date[:7]
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / path.name
+        if dest.exists():
+            dest = dest_dir / f"{path.stem}_{int(time.time())}.md"
+        shutil.move(str(path), str(dest))
+        total -= sizes[path]
+        moved.append(path.name)
+    return moved, int(total / cfg["chars_per_token"]), total > budget
+
+
+def archive_count(mem):
+    folder = mem / ARCHIVE
+    return sum(1 for _ in folder.rglob("*.md")) if folder.is_dir() else 0
+
+
+# ---------------------------------------------------------------- per-session state
+
+def session_key(payload):
+    sid = str(payload.get("session_id") or "unknown")
+    return hashlib.sha1(sid.encode("utf-8")).hexdigest()[:16]
+
+
+class SessionState:
+    """dirty: files edited and not yet covered by a record.
+    unlogged: files the Stop hook gave up on; reported at the next session start."""
+
+    def __init__(self, mem, payload):
+        self.path = mem / STATE_DIR / f"{session_key(payload)}.json"
+        self.lock = Lock(self.path)
+
+    def __enter__(self):
+        self.lock.__enter__()
+        self.data = load_json(self.path, {})
+        for key in ("dirty", "unlogged"):
+            if not isinstance(self.data.get(key), list):
+                self.data[key] = []
+        return self.data
+
+    def __exit__(self, *exc):
+        try:
+            if exc[0] is None:
+                self.data["updated"] = time.time()
+                write_atomic(self.path, json.dumps(self.data, indent=1))
+        finally:
+            self.lock.__exit__()
+
+
+def mark_run(mem, event):
+    """Record that a hook really fired, so `check` can prove the wiring works."""
+    path = mem / STATE_DIR / "_last_run.json"
+    with Lock(path):
+        data = load_json(path, {})
+        data[event] = dt.datetime.now().isoformat(timespec="seconds")
+        write_atomic(path, json.dumps(data, indent=1))
+
+
+def collect_debt(mem, own_key):
+    """Files edited in earlier sessions that never got a record. Clears what it reports."""
+    files = []
+    folder = mem / STATE_DIR
+    if not folder.is_dir():
+        return files
+    now = time.time()
+    for path in folder.glob("*.json"):
+        if path.name.startswith("_") or path.stem == own_key:
+            continue
+        data = load_json(path, {})
+        age = now - float(data.get("updated") or 0)
+        pending = list(data.get("unlogged") or [])
+        # A session with dirty files that went quiet ended without logging them.
+        # The 10 minute margin keeps a parallel live session from being reported.
+        if age > 600:
+            pending += data.get("dirty") or []
+        if pending:
+            files += [f for f in pending if f not in files]
+            data["unlogged"] = []
+            if age > 600:
+                data["dirty"] = []
+            write_atomic(path, json.dumps(data, indent=1))
+        # A finished session with nothing pending has no further use for its state file.
+        if age > 30 * 86400 or (age > 86400 and not data.get("dirty")):
+            path.unlink(missing_ok=True)
+    return files
+
+
+# ---------------------------------------------------------------- text given to the model
+
+def rules_text(cfg):
+    return f"""## How to use this memory
+You have not seen earlier sessions in this folder. hafiza/ is how you know what happened, and how the next session will know what you did.
+
+Reading
+- Memory is a hint, the code is the truth. If they disagree, trust the code and correct the memory.
+- Records are listed below, not loaded. Open one when the task touches its topic; older ones are under hafiza/{ARCHIVE}/ (search by file name or keyword).
+- Read hafiza/DECISIONS.md before reopening a question that looks settled.
+
+Writing - before you end any turn in which you changed files, or learned something worth keeping (a decision, a result the user reported, an approach that failed):
+- One record per topic per day: hafiza/{RECORDS}/YYYY-MM-DD_topic-slug.md. If today's record for that topic exists, update it; otherwise create it. Separate topics in one session get separate records. Reuse a topic slug from the list below when one fits.
+- Record layout (all headings required; write "None." under one that does not apply):
+  # YYYY-MM-DD - topic-slug
+  summary: one line, under 200 chars
+  ## Goal        what the user asked for, in one or two lines
+  ## Done        outcomes, not steps; name the files
+  ## Why         the reason behind a choice a reader would question
+  ## Dead ends   what was tried and failed, and why
+  ## Left as     working / broken / untested, and which of those you actually verified
+  ## Next        the concrete next step
+- Write what the code and git cannot show: why, what failed, what is unverified. Do not narrate steps, restate a diff, or describe what a reader sees by opening the file (signatures, names, formatting).
+- Size the record to what is non-obvious. A small change with no surprises is the summary plus a few lines, and "None." is a complete answer under a heading. A record longer than the change it describes is too long.
+- Each fact lives in one place. A preference goes only in hafiza/PREFERENCES.md, a decision only in hafiza/DECISIONS.md, the detail of a piece of work only in its record. hafiza/STATE.md is the map: a line or two per area saying where it stands, with no test output and no detail a record already holds.
+- Write for a reader who saw none of this conversation: paths relative to the project root, absolute dates, no "the above".
+- Tag by source where the source matters (results, current state, constraints): [ran] you ran it and saw the result, [user] the user told you, [assumed] not verified. Do not tag every line. Numbers carry units and conditions. Changed settings show old -> new.
+- Update hafiza/STATE.md, DECISIONS.md (decision, why, rejected alternative) and PREFERENCES.md only when what they hold actually changed. In STATE.md edit just the section that changed and keep the file under {cfg['state_max_chars']} chars.
+- If the same kind of data keeps coming (for example test results), give it its own file in hafiza/ and list it under "Other files" in STATE.md.
+- Notes are written in English. Keep a record under {cfg['record_max_chars']} chars.
+- When you wrote memory this turn, end your reply with one short line, in the user's language, saying what you saved. When you wrote none, do not mention memory at all.
+- If the user's message contains [nolog], write no memory for that turn."""
+
+
+def session_start_text(project, mem, payload):
+    cfg = config(mem)
+    moved, tokens, over = archive_pass(mem, cfg)
+    debt = collect_debt(mem, session_key(payload))
+    recs = records(mem)
+
+    head = [f"[hafiza] Project memory is active in this folder. Today is {today():%Y-%m-%d (%A)}."]
+    if payload.get("source") == "compact":
+        head.append("The conversation was just compacted; memory is reloaded below.")
+
+    warnings = []
+    if debt:
+        warnings.append("An earlier session edited these files without writing a record: "
+                        + ", ".join(debt[:15])
+                        + ". Inspect them and write the missing record before starting new work.")
+    if (project / ".git").is_file():
+        warnings.append("This folder is a git worktree. Memory written here stays in this copy until it is merged; "
+                        "tell the user.")
+    if over:
+        warnings.append(f"Active records are about {tokens} tokens, over the {cfg['active_token_budget']} budget, "
+                        "and only the newest record of each topic is left. Tell the user to run /hafiza-kontrol.")
+    state_raw = read_text(mem / "STATE.md")
+    if len(state_raw) > cfg["state_max_chars"]:
+        warnings.append(f"hafiza/STATE.md is {len(state_raw)} chars, over the {cfg['state_max_chars']} limit. "
+                        "Trim outdated parts this session.")
+
+    def block(title, path):
+        body = strip_comments(read_text(mem / path))
+        body = re.sub(r"^# .*\n?", "", body, count=1).strip()
+        # Headings with nothing under them are template leftovers; do not spend context on them.
+        body = re.sub(r"^##[^\n]*\n(?:\s*\n)*(?=##|\Z)", "", body + "\n", flags=re.M).strip()
+        return f"## {title} (hafiza/{path})\n" + (body if has_content(body) else "(empty - nothing recorded yet)")
+
+    decisions = [h for h in re.findall(r"^##\s+(.+?)\s*$", strip_comments(read_text(mem / "DECISIONS.md")), flags=re.M)]
+    decisions_block = "## DECISIONS (titles only; full text in hafiza/DECISIONS.md)\n" + (
+        "\n".join(f"- {d}" for d in decisions) if decisions else "(none yet)")
+
+    lines = [f"- {path.name} - {summary_of(read_text(path)) or '(no summary)'}" for _, _, path in reversed(recs)]
+    topics = sorted({topic for _, topic, _ in recs})
+    tail = []
+    if topics:
+        tail.append("Topic slugs in use: " + ", ".join(topics))
+    archived = archive_count(mem)
+    if archived:
+        tail.append(f"Archive: {archived} older records under hafiza/{ARCHIVE}/.")
+    if moved:
+        tail.append(f"Moved to archive just now: {', '.join(moved)}")
+
+    fixed = [
+        "\n".join(head),
+        "## WARNINGS\n" + "\n".join(f"- {w}" for w in warnings) if warnings else "",
+        rules_text(cfg),
+        block("STATE", "STATE.md"),
+        block("PREFERENCES", "PREFERENCES.md"),
+        decisions_block,
+    ]
+    fixed_text = "\n\n".join(part for part in fixed if part)
+    records_head = f"## RECORDS (hafiza/{RECORDS}/, newest first)"
+    room = HOOK_OUTPUT_LIMIT - len(fixed_text) - len(records_head) - sum(len(t) + 1 for t in tail) - 80
+    shown = []
+    for line in lines:
+        if room - len(line) - 1 < 0:
+            break
+        shown.append(line)
+        room -= len(line) + 1
+    if len(shown) < len(lines):
+        tail.insert(0, f"({len(lines) - len(shown)} more records not listed; list hafiza/{RECORDS}/ to see them)")
+    records_text = "\n".join([records_head] + (shown or ["(none yet)"]) + tail)
+    return (fixed_text + "\n\n" + records_text)[:HOOK_OUTPUT_LIMIT]
+
+
+# ---------------------------------------------------------------- hooks
+
+def find_project(payload):
+    """The project root is the nearest folder, from cwd upward, that holds hafiza/config.json."""
+    starts = [os.environ.get("CLAUDE_PROJECT_DIR"), payload.get("cwd"), os.getcwd()]
+    for start in starts:
+        if not start:
+            continue
+        here = Path(start)
+        for folder in [here, *here.parents]:
+            if (folder / MEM / "config.json").is_file():
+                return folder
+    return None
+
+
+def relative(project, file_path):
+    try:
+        base = os.path.normcase(os.path.abspath(project))
+        full = os.path.normcase(os.path.abspath(os.path.join(project, file_path)))
+        if os.path.commonpath([base, full]) != base:
+            return None
+        return Path(os.path.relpath(os.path.abspath(os.path.join(project, file_path)), project)).as_posix()
+    except (ValueError, OSError):
+        return None
+
+
+def hook_session_start(project, mem, payload):
+    out(session_start_text(project, mem, payload))
+
+
+def hook_prompt(project, mem, payload):
+    cfg = config(mem)
+    prompt = str(payload.get("prompt") or "")
+    remind = 0
+    with SessionState(mem, payload) as state:
+        state["nolog"] = "[nolog]" in prompt.lower()
+        state["blocked"] = False
+        state["prompts"] = int(state.get("prompts") or 0) + 1
+        if state["prompts"] >= cfg["remind_after_prompts"] and not state["nolog"]:
+            remind = state["prompts"]
+            state["prompts"] = 0
+    if remind:
+        out(f"[hafiza] {remind} messages since the last memory write. If something worth keeping came up "
+            "(a decision, a result the user reported, an approach that failed), record it in hafiza/ before "
+            "ending this turn. If nothing did, ignore this.")
+
+
+def hook_post_tool(project, mem, payload):
+    tool_input = payload.get("tool_input") or {}
+    file_path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    rel = relative(project, file_path) if file_path else None
+    if not rel:
+        return
+    parts = rel.split("/")
+    if parts[0] == ".claude":
+        return
+    if parts[0] != MEM:
+        with SessionState(mem, payload) as state:
+            if not state.get("nolog") and rel not in state["dirty"]:
+                state["dirty"] = (state["dirty"] + [rel])[-30:]
+        return
+    if len(parts) > 1 and parts[1] in (ARCHIVE, STATE_DIR):
+        return
+
+    cfg = config(mem)
+    feedback = ""
+    is_record = len(parts) == 3 and parts[1] == RECORDS and rel.endswith(".md")
+    if is_record:
+        path = project / rel
+        problems = validate_record(path, read_text(path), cfg, fresh=True, project=project)
+        if problems:
+            out(json.dumps({"decision": "block", "reason": (
+                f"[hafiza] {rel} does not follow the record format. Fix it now:\n- " + "\n- ".join(problems))}))
+            return
+    elif rel == f"{MEM}/STATE.md":
+        size = len(read_text(project / rel))
+        if size > cfg["state_max_chars"]:
+            feedback = (f"[hafiza] hafiza/STATE.md is now {size} chars, over the {cfg['state_max_chars']} limit. "
+                        "Remove outdated parts; the detail already lives in the records.")
+    with SessionState(mem, payload) as state:
+        state["prompts"] = 0
+        if is_record:
+            state["dirty"] = []
+            state["unlogged"] = []
+    if feedback:
+        out(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": feedback}}))
+
+
+def hook_stop(project, mem, payload):
+    reason = ""
+    with SessionState(mem, payload) as state:
+        if not state["dirty"]:
+            return
+        # Block once per user prompt. The second time through, whatever is still
+        # unlogged becomes debt for the next session instead of a loop.
+        if payload.get("stop_hook_active") or state.get("blocked"):
+            state["unlogged"] = (state["unlogged"] + [f for f in state["dirty"] if f not in state["unlogged"]])[-30:]
+            state["dirty"] = []
+            return
+        state["blocked"] = True
+        reason = (
+            "[hafiza] You changed files this turn and have not written a memory record for them: "
+            + ", ".join(state["dirty"][:15])
+            + f". Before finishing, create or update hafiza/{RECORDS}/{today()}_<topic-slug>.md in the required "
+            "format (one record per topic), and update hafiza/STATE.md if the project state changed. "
+            "If these edits are truly not worth a record, say so in one line and stop.")
+    out(json.dumps({"decision": "block", "reason": reason}))
+
+
+HOOKS = {
+    "session-start": hook_session_start,
+    "prompt": hook_prompt,
+    "post-tool": hook_post_tool,
+    "stop": hook_stop,
+}
+
+
+def run_hook(event):
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        project = find_project(payload)
+        if not project:
+            return
+        mem = project / MEM
+        mark_run(mem, event)
+        HOOKS[event](project, mem, payload)
+    except Exception:  # fail open, see module docstring
+        pass
+
+
+# ---------------------------------------------------------------- install / uninstall / check
+
+def script_path():
+    return Path(__file__).resolve().as_posix()
+
+
+def python_path():
+    return Path(sys.executable).as_posix()
+
+
+def hook_config():
+    def handler(event, timeout):
+        return {"type": "command", "command": python_path(), "args": [script_path(), "hook", event],
+                "timeout": timeout}
+    return {
+        "SessionStart": [{"hooks": [handler("session-start", 20)]}],
+        "UserPromptSubmit": [{"hooks": [handler("prompt", 10)]}],
+        "PostToolUse": [{"matcher": EDIT_TOOLS, "hooks": [handler("post-tool", 10)]}],
+        "Stop": [{"hooks": [handler("stop", 10)]}],
+    }
+
+
+def is_ours(handler):
+    args = handler.get("args") if isinstance(handler, dict) else None
+    return isinstance(args, list) and any(str(a).replace("\\", "/").endswith("/hafiza.py") for a in args)
+
+
+def strip_ours(settings):
+    hooks = settings.get("hooks")
+    if isinstance(hooks, dict):
+        for event in list(hooks):
+            groups = []
+            for group in hooks[event] if isinstance(hooks[event], list) else []:
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                    kept = [h for h in group["hooks"] if not is_ours(h)]
+                    if not kept:
+                        continue
+                    group = {**group, "hooks": kept}
+                groups.append(group)
+            if groups:
+                hooks[event] = groups
+            else:
+                del hooks[event]
+        if not hooks:
+            del settings["hooks"]
+    perms = settings.get("permissions")
+    if isinstance(perms, dict) and isinstance(perms.get("allow"), list):
+        perms["allow"] = [r for r in perms["allow"] if r != ALLOW_RULE]
+        if not perms["allow"]:
+            del perms["allow"]
+        if not perms:
+            del settings["permissions"]
+    return settings
+
+
+def load_settings(project):
+    path = project / SETTINGS
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(read_text(path))
+    except ValueError as err:
+        raise SystemExit(f"FAIL: {path} is not valid JSON ({err}). Fix it by hand; nothing was changed.")
+    if not isinstance(data, dict):
+        raise SystemExit(f"FAIL: {path} is not a JSON object. Nothing was changed.")
+    return data
+
+
+def cmd_install(project, force):
+    if not project.is_dir():
+        raise SystemExit(f"FAIL: {project} is not a folder.")
+    home = Path.home().resolve()
+    resolved = project.resolve()
+    if resolved == home or (home / ".claude") in [resolved, *resolved.parents]:
+        raise SystemExit("FAIL: refusing to install into the home folder or ~/.claude.")
+    if "scratch-workspaces" in resolved.parts and not force:
+        raise SystemExit("FAIL: this is a temporary session folder (no project folder was chosen), "
+                         "so memory written here would be deleted with the session. Nothing was changed.")
+    mem = project / MEM
+    for folder in (mem / RECORDS, mem / ARCHIVE, mem / STATE_DIR):
+        folder.mkdir(parents=True, exist_ok=True)
+    created = []
+    for name, text in (("STATE.md", STATE_TEMPLATE), ("DECISIONS.md", DECISIONS_TEMPLATE),
+                       ("PREFERENCES.md", PREFERENCES_TEMPLATE),
+                       ("config.json", json.dumps(DEFAULTS, indent=2) + "\n"),
+                       (".gitignore", f"{STATE_DIR}/\n")):
+        if not (mem / name).exists():
+            write_atomic(mem / name, text)
+            created.append(name)
+
+    settings = strip_ours(load_settings(project))
+    hooks = settings.setdefault("hooks", {})
+    for event, groups in hook_config().items():
+        hooks.setdefault(event, []).extend(groups)
+    allow = settings.setdefault("permissions", {}).setdefault("allow", [])
+    if ALLOW_RULE not in allow:
+        allow.append(ALLOW_RULE)
+    write_atomic(project / SETTINGS, json.dumps(settings, indent=2) + "\n")
+
+    out(f"OK: memory is installed in {mem}\n"
+        f"- files created: {', '.join(created) if created else 'none (existing memory kept as is)'}\n"
+        f"- hooks and the write permission for {MEM}/ are in {project / SETTINGS}\n"
+        f"- existing records: {len(records(mem))} active, {archive_count(mem)} archived\n"
+        "- the write-side hooks are picked up right away: this session already tracks edits and asks for records.\n"
+        "- memory and its rules are loaded at session start, so reading is automatic from the next session on.\n")
+
+
+def cmd_uninstall(project):
+    path = project / SETTINGS
+    if not path.exists():
+        out(f"OK: nothing to remove, {path} does not exist. {MEM}/ was not touched.\n")
+        return
+    settings = strip_ours(load_settings(project))
+    if settings:
+        write_atomic(path, json.dumps(settings, indent=2) + "\n")
+    else:
+        path.unlink()
+    out(f"OK: hooks and the {MEM}/ write permission were removed from {path}.\n"
+        f"- {project / MEM} was not touched; run /hafiza again to pick up where it left off.\n"
+        "- sessions already open keep their hooks until they are closed.\n")
+
+
+def cmd_check(project):
+    mem = project / MEM
+    lines = []
+
+    def report(level, text):
+        lines.append(f"{level}: {text}")
+
+    if not (mem / "config.json").is_file():
+        out(f"FAIL: memory is not installed in {project} (no {MEM}/config.json). Run /hafiza first.\n")
+        return
+    cfg = config(mem)
+
+    try:
+        settings = load_json(project / SETTINGS, {})
+        found = {event: [h for g in groups if isinstance(g, dict) for h in g.get("hooks", []) if is_ours(h)]
+                 for event, groups in (settings.get("hooks") or {}).items() if isinstance(groups, list)}
+        for event in hook_config():
+            handlers = found.get(event) or []
+            if not handlers:
+                report("FAIL", f"{event} hook is not registered in {SETTINGS.as_posix()}")
+                continue
+            handler = handlers[0]
+            if not Path(handler["command"]).exists():
+                report("FAIL", f"{event} hook points at a missing Python: {handler['command']}")
+            elif not Path(handler["args"][0]).exists():
+                report("FAIL", f"{event} hook points at a missing script: {handler['args'][0]}")
+            elif Path(handler["args"][0]).as_posix() != script_path():
+                report("WARN", f"{event} hook uses another copy of the script: {handler['args'][0]}")
+            else:
+                report("OK", f"{event} hook registered")
+        allow = (settings.get("permissions") or {}).get("allow") or []
+        report("OK" if ALLOW_RULE in allow else "WARN",
+               f"write permission {ALLOW_RULE} " + ("present" if ALLOW_RULE in allow else "missing: every memory write will ask"))
+    except Exception as err:
+        report("FAIL", f"could not read {SETTINGS.as_posix()}: {err}")
+
+    runs = load_json(mem / STATE_DIR / "_last_run.json", {})
+    for event in HOOKS:
+        if event in runs:
+            report("OK", f"hook '{event}' last fired {runs[event]}")
+        else:
+            report("WARN", f"hook '{event}' has never fired in this folder")
+
+    for name in ("STATE.md", "DECISIONS.md", "PREFERENCES.md"):
+        if not (mem / name).is_file():
+            report("FAIL", f"{MEM}/{name} is missing")
+    state_size = len(read_text(mem / "STATE.md"))
+    report("OK" if state_size <= cfg["state_max_chars"] else "WARN",
+           f"STATE.md is {state_size} of {cfg['state_max_chars']} chars")
+
+    recs = records(mem)
+    chars = sum(len(read_text(p)) for _, _, p in recs)
+    tokens = int(chars / cfg["chars_per_token"])
+    over = tokens > cfg["active_token_budget"]
+    report("WARN" if over else "OK",
+           f"{len(recs)} active records, about {tokens} of {cfg['active_token_budget']} tokens; "
+           f"{archive_count(mem)} archived")
+    if recs:
+        report("OK", f"newest record: {recs[-1][2].name}")
+    if over:
+        newest = {}
+        for date, topic, path in recs:
+            newest[topic] = (date, path.name)
+        oldest = sorted(newest.values())[:8]
+        report("WARN", "over budget and only the newest record of each topic is left. Oldest topics: "
+               + ", ".join(name for _, name in oldest)
+               + f". Move the ones no longer needed into {MEM}/{ARCHIVE}/ or raise active_token_budget in {MEM}/config.json.")
+    stray = [p.name for p in (mem / RECORDS).iterdir() if p.is_file() and not RECORD_RE.match(p.name)] \
+        if (mem / RECORDS).is_dir() else []
+    if stray:
+        report("WARN", f"files in {RECORDS}/ with a wrong name (ignored by the system): {', '.join(stray[:10])}")
+    checked = [(p.name, validate_record(p, read_text(p), cfg, project=project)) for _, _, p in recs]
+    bad = [f"{name} ({'; '.join(problems)})" for name, problems in checked if problems]
+    if bad:
+        report("WARN", "records that break the format: " + " | ".join(bad[:5]))
+
+    pending = []
+    for path in (mem / STATE_DIR).glob("*.json"):
+        if not path.name.startswith("_"):
+            data = load_json(path, {})
+            pending += (data.get("unlogged") or []) + (data.get("dirty") or [])
+    if pending:
+        report("WARN", "edited files with no record yet: " + ", ".join(sorted(set(pending))[:15]))
+    if (project / ".git").is_file():
+        report("WARN", "this folder is a git worktree; memory written here stays in this copy until merged")
+
+    out("\n".join(lines) + "\n")
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "hook" and argv[1] in HOOKS:
+        run_hook(argv[1])
+        return 0
+    if not argv or argv[0] not in ("install", "uninstall", "check", "rules"):
+        out(__doc__)
+        return 2
+    project = Path.cwd()
+    if "--project" in argv:
+        project = Path(argv[argv.index("--project") + 1])
+    project = Path(os.path.abspath(project))
+    if argv[0] == "install":
+        cmd_install(project, "--force" in argv)
+    elif argv[0] == "uninstall":
+        cmd_uninstall(project)
+    elif argv[0] == "check":
+        cmd_check(project)
+    else:
+        out(rules_text(config(project / MEM)) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
