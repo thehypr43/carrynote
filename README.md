@@ -103,3 +103,7 @@ Notlar İngilizce tutulur (daha az token). Model her bilgiyi kaynağına göre i
 ## Kaldırma
 
 Bir projede kapatmak için o projede `/hafiza-kapat` yaz. Sistemi tamamen kaldırmak için `~/.claude/skills/` altındaki `hafiza`, `hafiza-kontrol` ve `hafiza-kapat` klasörlerini sil.
+
+## Lisans
+
+[MIT](LICENSE)
