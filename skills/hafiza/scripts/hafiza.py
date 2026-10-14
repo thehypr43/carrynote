@@ -3,8 +3,12 @@
 
 One file, standard library only. Used two ways:
 
-  hafiza.py install|uninstall|check|rules [--project DIR]   run by the /hafiza skills
-  hafiza.py hook session-start|prompt|post-tool|stop        run by Claude Code hooks (JSON on stdin)
+  hafiza.py install|set-mode|uninstall|check|rules|brief|done [--project DIR]   run by the /hafiza-* skills
+  hafiza.py hook session-start|prompt|post-tool|stop                           run by Claude Code hooks (JSON on stdin)
+
+A project's memory runs in one of two modes, stored in hafiza/config.json:
+  manual  memory is read at session start; it is written only when the user runs /hafiza-manuel
+  auto    memory is also written by the model after every piece of work, enforced by the Stop hook
 
 Nothing here is project specific. A project opts in by running `install`, which
 creates <project>/hafiza/ and registers the hooks in <project>/.claude/settings.local.json.
@@ -109,6 +113,17 @@ def config(mem):
         if key in DEFAULTS and isinstance(value, (int, float)) and value > 0:
             cfg[key] = value
     return cfg
+
+
+def mode(mem):
+    """Installs from before modes existed have no key and stay automatic."""
+    return "manual" if load_json(mem / "config.json", {}).get("mode") == "manual" else "auto"
+
+
+def set_mode(mem, value):
+    data = load_json(mem / "config.json", {})
+    data["mode"] = value
+    write_atomic(mem / "config.json", json.dumps(data, indent=2) + "\n")
 
 
 def today():
@@ -325,17 +340,18 @@ def collect_debt(mem, own_key):
 
 # ---------------------------------------------------------------- text given to the model
 
-def rules_text(cfg):
+def reading_rules():
     return f"""## How to use this memory
 You have not seen earlier sessions in this folder. hafiza/ is how you know what happened, and how the next session will know what you did.
 
 Reading
 - Memory is a hint, the code is the truth. If they disagree, trust the code and correct the memory.
 - Records are listed below, not loaded. Open one when the task touches its topic; older ones are under hafiza/{ARCHIVE}/ (search by file name or keyword).
-- Read hafiza/DECISIONS.md before reopening a question that looks settled.
+- Read hafiza/DECISIONS.md before reopening a question that looks settled."""
 
-Writing - before you end any turn in which you changed files, or learned something worth keeping (a decision, a result the user reported, an approach that failed):
-- One record per topic per day: hafiza/{RECORDS}/YYYY-MM-DD_topic-slug.md. If today's record for that topic exists, update it; otherwise create it. Separate topics in one session get separate records. Reuse a topic slug from the list below when one fits.
+
+def record_rules(cfg):
+    return f"""- One record per topic per day: hafiza/{RECORDS}/YYYY-MM-DD_topic-slug.md. If today's record for that topic exists, update it; otherwise create it. Separate topics in one session get separate records. Reuse a topic slug from the list below when one fits.
 - Record layout (all headings required; write "None." under one that does not apply):
   # YYYY-MM-DD - topic-slug
   summary: one line, under 200 chars
@@ -352,7 +368,21 @@ Writing - before you end any turn in which you changed files, or learned somethi
 - Tag by source where the source matters (results, current state, constraints): [ran] you ran it and saw the result, [user] the user told you, [assumed] not verified. Do not tag every line. Numbers carry units and conditions. Changed settings show old -> new.
 - Update hafiza/STATE.md, DECISIONS.md (decision, why, rejected alternative) and PREFERENCES.md only when what they hold actually changed. In STATE.md edit just the section that changed and keep the file under {cfg['state_max_chars']} chars.
 - If the same kind of data keeps coming (for example test results), give it its own file in hafiza/ and list it under "Other files" in STATE.md.
-- Notes are written in English. Keep a record under {cfg['record_max_chars']} chars.
+- Notes are written in English. Keep a record under {cfg['record_max_chars']} chars."""
+
+
+def rules_text(cfg, auto=True):
+    if not auto:
+        return reading_rules() + f"""
+
+Writing
+- This memory is in manual mode. Do not write to hafiza/ on your own, and do not bring memory up in your replies.
+- The user saves a session by running /hafiza-manuel.
+- If the user asks you directly to save something, get the record format first by running: "{python_path()}" "{script_path()}" rules"""
+    return reading_rules() + """
+
+Writing - before you end any turn in which you changed files, or learned something worth keeping (a decision, a result the user reported, an approach that failed):
+""" + record_rules(cfg) + """
 - When you wrote memory this turn, end your reply with one short line, in the user's language, saying what you saved. When you wrote none, do not mention memory at all.
 - If the user's message contains [nolog], write no memory for that turn."""
 
@@ -363,15 +393,24 @@ def session_start_text(project, mem, payload):
     debt = collect_debt(mem, session_key(payload))
     recs = records(mem)
 
-    head = [f"[hafiza] Project memory is active in this folder. Today is {today():%Y-%m-%d (%A)}."]
+    auto = mode(mem) == "auto"
+    head = [f"[hafiza] Project memory is active in this folder ({'automatic' if auto else 'manual'} mode). "
+            f"Today is {today():%Y-%m-%d (%A)}."]
     if payload.get("source") == "compact":
         head.append("The conversation was just compacted; memory is reloaded below.")
+        if not auto:
+            head.append("This session has not been saved in full. In your next reply tell the user, in one line, "
+                        "to run /hafiza-manuel now, before more detail is lost.")
 
     warnings = []
-    if debt:
+    if debt and auto:
         warnings.append("An earlier session edited these files without writing a record: "
                         + ", ".join(debt[:15])
                         + ". Inspect them and write the missing record before starting new work.")
+    elif debt:
+        warnings.append("An earlier session changed these files and was closed without /hafiza-manuel, so its work "
+                        "is not in memory: " + ", ".join(debt[:15])
+                        + ". Say so in your first reply and offer to write the missing record from what the files show.")
     if (project / ".git").is_file():
         warnings.append("This folder is a git worktree. Memory written here stays in this copy until it is merged; "
                         "tell the user.")
@@ -408,7 +447,7 @@ def session_start_text(project, mem, payload):
     fixed = [
         "\n".join(head),
         "## WARNINGS\n" + "\n".join(f"- {w}" for w in warnings) if warnings else "",
-        rules_text(cfg),
+        rules_text(cfg, auto),
         block("STATE", "STATE.md"),
         block("PREFERENCES", "PREFERENCES.md"),
         decisions_block,
@@ -466,7 +505,7 @@ def hook_prompt(project, mem, payload):
         state["nolog"] = "[nolog]" in prompt.lower()
         state["blocked"] = False
         state["prompts"] = int(state.get("prompts") or 0) + 1
-        if state["prompts"] >= cfg["remind_after_prompts"] and not state["nolog"]:
+        if mode(mem) == "auto" and state["prompts"] >= cfg["remind_after_prompts"] and not state["nolog"]:
             remind = state["prompts"]
             state["prompts"] = 0
     if remind:
@@ -517,6 +556,10 @@ def hook_post_tool(project, mem, payload):
 
 
 def hook_stop(project, mem, payload):
+    # Manual mode never interrupts. Edited files stay marked, and a session closed
+    # without /hafiza-manuel is reported by the next session's start hook.
+    if mode(mem) != "auto":
+        return
     reason = ""
     with SessionState(mem, payload) as state:
         if not state["dirty"]:
@@ -629,7 +672,7 @@ def load_settings(project):
     return data
 
 
-def cmd_install(project, force):
+def cmd_install(project, force, want_mode):
     if not project.is_dir():
         raise SystemExit(f"FAIL: {project} is not a folder.")
     home = Path.home().resolve()
@@ -640,6 +683,7 @@ def cmd_install(project, force):
         raise SystemExit("FAIL: this is a temporary session folder (no project folder was chosen), "
                          "so memory written here would be deleted with the session. Nothing was changed.")
     mem = project / MEM
+    existed = (mem / "config.json").is_file()
     for folder in (mem / RECORDS, mem / ARCHIVE, mem / STATE_DIR):
         folder.mkdir(parents=True, exist_ok=True)
     created = []
@@ -660,12 +704,72 @@ def cmd_install(project, force):
         allow.append(ALLOW_RULE)
     write_atomic(project / SETTINGS, json.dumps(settings, indent=2) + "\n")
 
+    # A fresh install starts manual; an existing one keeps its mode unless one was asked for.
+    if want_mode or not existed:
+        set_mode(mem, want_mode or "manual")
+    current = mode(mem)
+    how = ("- mode: automatic. The model writes a record after every piece of work, starting in this session.\n"
+           if current == "auto" else
+           "- mode: manual. Nothing is written until the user runs /hafiza-manuel; /hafiza-oto switches to automatic.\n")
     out(f"OK: memory is installed in {mem}\n"
         f"- files created: {', '.join(created) if created else 'none (existing memory kept as is)'}\n"
         f"- hooks and the write permission for {MEM}/ are in {project / SETTINGS}\n"
         f"- existing records: {len(records(mem))} active, {archive_count(mem)} archived\n"
-        "- the write-side hooks are picked up right away: this session already tracks edits and asks for records.\n"
-        "- memory and its rules are loaded at session start, so reading is automatic from the next session on.\n")
+        + how +
+        "- memory is loaded at session start, so reading is automatic from the next session on.\n")
+
+
+def require_installed(project):
+    mem = project / MEM
+    if not (mem / "config.json").is_file():
+        raise SystemExit(f"FAIL: memory is not installed in {project}. Run /hafiza-baslat first.")
+    return mem
+
+
+def cmd_set_mode(project, value):
+    mem = require_installed(project)
+    set_mode(mem, value)
+    if value == "manual":
+        out("OK: mode is now manual. Memory is still read at every session start; it is written only when the "
+            "user runs /hafiza-manuel. Nothing in hafiza/ was touched.\n")
+    else:
+        out("OK: mode is now automatic.\n")
+
+
+def cmd_brief(project, session):
+    """Instructions for /hafiza-manuel: save the whole session in one go."""
+    mem = require_installed(project)
+    cfg = config(mem)
+    with SessionState(mem, {"session_id": session}) as state:
+        edited = sorted(set(state["dirty"] + state["unlogged"]))
+    topics = sorted({topic for _, topic, _ in records(mem)})
+    done_cmd = f'"{python_path()}" "{script_path()}" done --project "{project.as_posix()}" --session "{session}"'
+    out(f"""[hafiza] Save this session to memory now. Today is {today():%Y-%m-%d (%A)}.
+
+1. Go over the whole conversation and list what happened: pieces of work, decisions, results the user reported, approaches that failed, preferences the user stated.
+2. Drop what the next session does not need: trivial edits, questions that were answered and are finished, anything fully visible in the code. Saving nothing is a valid outcome.
+3. Group what is left by topic and write one record per topic in hafiza/{RECORDS}/. If today's record for a topic exists, update it instead of adding a second one.
+4. Update hafiza/STATE.md, DECISIONS.md and PREFERENCES.md where what they hold changed.
+5. Run this so the next session is not told this one went unsaved:
+   {done_cmd}
+6. Tell the user, briefly and in their language: each record you wrote with a one-line description, which of the other files you changed, and one line listing what you left out, so they can ask for it to be added.
+
+If this conversation was compacted earlier, say so: detail from before the compaction may be missing from the records.
+
+Files the tracker saw edited in this session and not yet covered by a record: {', '.join(edited) if edited else '(none)'}
+Topic slugs in use: {', '.join(topics) if topics else '(none yet)'}
+
+Record rules:
+{record_rules(cfg)}
+""")
+
+
+def cmd_done(project, session):
+    mem = require_installed(project)
+    with SessionState(mem, {"session_id": session}) as state:
+        state["dirty"] = []
+        state["unlogged"] = []
+    out("OK: this session is marked as saved.\n")
 
 
 def cmd_uninstall(project):
@@ -679,7 +783,7 @@ def cmd_uninstall(project):
     else:
         path.unlink()
     out(f"OK: hooks and the {MEM}/ write permission were removed from {path}.\n"
-        f"- {project / MEM} was not touched; run /hafiza again to pick up where it left off.\n"
+        f"- {project / MEM} was not touched; run /hafiza-baslat or /hafiza-oto to turn it back on.\n"
         "- sessions already open keep their hooks until they are closed.\n")
 
 
@@ -691,9 +795,11 @@ def cmd_check(project):
         lines.append(f"{level}: {text}")
 
     if not (mem / "config.json").is_file():
-        out(f"FAIL: memory is not installed in {project} (no {MEM}/config.json). Run /hafiza first.\n")
+        out(f"FAIL: memory is not installed in {project} (no {MEM}/config.json). Run /hafiza-baslat first.\n")
         return
     cfg = config(mem)
+    report("OK", "mode is automatic: the model writes a record after every piece of work" if mode(mem) == "auto"
+           else "mode is manual: memory is written only when /hafiza-manuel is run")
 
     try:
         settings = load_json(project / SETTINGS, {})
@@ -765,7 +871,8 @@ def cmd_check(project):
             data = load_json(path, {})
             pending += (data.get("unlogged") or []) + (data.get("dirty") or [])
     if pending:
-        report("WARN", "edited files with no record yet: " + ", ".join(sorted(set(pending))[:15]))
+        report("WARN" if mode(mem) == "auto" else "OK",
+               "edited files with no record yet: " + ", ".join(sorted(set(pending))[:15]))
     if (project / ".git").is_file():
         report("WARN", "this folder is a git worktree; memory written here stays in this copy until merged")
 
@@ -776,21 +883,32 @@ def main(argv):
     if len(argv) >= 2 and argv[0] == "hook" and argv[1] in HOOKS:
         run_hook(argv[1])
         return 0
-    if not argv or argv[0] not in ("install", "uninstall", "check", "rules"):
+    commands = ("install", "set-mode", "uninstall", "check", "rules", "brief", "done")
+    if not argv or argv[0] not in commands:
         out(__doc__)
         return 2
-    project = Path.cwd()
-    if "--project" in argv:
-        project = Path(argv[argv.index("--project") + 1])
-    project = Path(os.path.abspath(project))
+
+    def option(name):
+        return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else None
+
+    project = Path(os.path.abspath(option("--project") or Path.cwd()))
+    wanted = option("--mode")
+    if wanted not in (None, "auto", "manual"):
+        raise SystemExit("FAIL: --mode must be auto or manual.")
     if argv[0] == "install":
-        cmd_install(project, "--force" in argv)
+        cmd_install(project, "--force" in argv, wanted)
+    elif argv[0] == "set-mode":
+        cmd_set_mode(project, wanted or "manual")
+    elif argv[0] == "brief":
+        cmd_brief(project, option("--session") or "unknown")
+    elif argv[0] == "done":
+        cmd_done(project, option("--session") or "unknown")
     elif argv[0] == "uninstall":
         cmd_uninstall(project)
     elif argv[0] == "check":
         cmd_check(project)
     else:
-        out(rules_text(config(project / MEM)) + "\n")
+        out(rules_text(config(project / MEM)) + "\n")  # always the full writing rules
     return 0
 
 

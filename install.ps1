@@ -1,15 +1,17 @@
 # hafiza kurulumu (Windows). Kullanım:
 #   irm https://raw.githubusercontent.com/thehypr43/claude-hafiza/main/install.ps1 | iex
-# Üç komutu ~/.claude/skills altına indirir. Tekrar çalıştırmak günceller.
-# Hiçbir projeye dokunmaz; hafıza bir klasörde ancak orada /hafiza yazınca açılır.
+# Komutları ~/.claude/skills altına indirir. Tekrar çalıştırmak günceller.
+# Hiçbir projeye dokunmaz; hafıza bir klasörde ancak orada /hafiza-baslat yazınca açılır.
 
 $ErrorActionPreference = 'Stop'
 $base = 'https://raw.githubusercontent.com/thehypr43/claude-hafiza/main'
 $files = @(
-    'skills/hafiza/SKILL.md',
     'skills/hafiza/scripts/hafiza.py',
-    'skills/hafiza-kontrol/SKILL.md',
-    'skills/hafiza-kapat/SKILL.md'
+    'skills/hafiza-baslat/SKILL.md',
+    'skills/hafiza-manuel/SKILL.md',
+    'skills/hafiza-oto/SKILL.md',
+    'skills/hafiza-kapat/SKILL.md',
+    'skills/hafiza-kontrol/SKILL.md'
 )
 
 $python = Get-Command python -ErrorAction SilentlyContinue
@@ -25,7 +27,9 @@ foreach ($file in $files) {
     New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
     Invoke-WebRequest -Uri "$base/$file" -OutFile $dest -UseBasicParsing
 }
+# Eski sürümdeki /hafiza komutu artık /hafiza-oto; kalıntısını sil.
+Remove-Item -LiteralPath (Join-Path $root 'skills/hafiza/SKILL.md') -Force -ErrorAction SilentlyContinue
 
 Write-Host 'hafiza kuruldu.' -ForegroundColor Green
-Write-Host 'Kullanmak için: Claude Code''da proje klasöründe bir oturum aç ve /hafiza yaz.'
+Write-Host 'Kullanmak için: Claude Code''da proje klasöründe bir oturum aç ve /hafiza-baslat yaz.'
 Write-Host 'Açık oturumlar komutu görmüyorsa yeni oturum aç.'
