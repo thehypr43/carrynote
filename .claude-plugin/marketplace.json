@@ -1,0 +1,23 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "carrynote",
+  "description": "carrynote: per-project memory for Claude Code.",
+  "owner": {
+    "name": "thehypr43",
+    "url": "https://github.com/thehypr43"
+  },
+  "plugins": [
+    {
+      "name": "carrynote",
+      "description": "Per-project memory for Claude Code. Every new session starts knowing where the last one left off. Written only when you run /carrynote:save; turns Claude Code's auto memory off in that project.",
+      "version": "2.0.0",
+      "source": "./",
+      "category": "productivity",
+      "author": {
+        "name": "thehypr43"
+      },
+      "homepage": "https://github.com/thehypr43/carrynote",
+      "license": "MIT"
+    }
+  ]
+}

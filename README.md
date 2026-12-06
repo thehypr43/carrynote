@@ -1,88 +1,79 @@
-# claude-hafiza
+# carrynote
 
-Claude Code için proje bazlı hafıza. Bir klasörde açarsın, o klasörde başlattığın her yeni oturum önceki oturumlarda ne yapıldığını bilerek başlar. Yapılanları hafızaya ya sen istediğinde (manuel) ya da model her işten sonra kendiliğinden (otomatik) yazar.
+Per-project memory for Claude Code. Turn it on in a project folder, and every new session in that folder starts knowing where the last one left off: what the project is, where things stand, which decisions were made and why, what was tried and failed, and what comes next.
 
-- **Sen açmadıkça yok.** Kurulum sadece birkaç komut ekler. Hafıza, `/hafiza-baslat` yazdığın klasörde çalışır; diğer projelerine dokunmaz.
-- **Her şey projenin içinde.** Notlar `hafiza/` klasöründe düz markdown dosyaları olarak durur; açıp okuyabilir, elle düzeltebilirsin.
-- **Ekstra servis yok.** Arka plan süreci, veritabanı, API anahtarı ya da ikinci bir model yok. Tek Python dosyası ve Claude Code'un kendi hook'ları.
+- **Off until you turn it on.** The plugin does nothing in a folder until you run `/carrynote:start` there. Your other projects are not touched.
+- **Everything stays in the project.** Notes are plain markdown files in a `carrynote/` folder. Open them, edit them, commit them with your code.
+- **You decide when to save.** Nothing is written until you run `/carrynote:save`.
+- **One memory, not two.** In a folder where carrynote is on, Claude Code's own auto memory is turned off, so the two never hold different versions of the same fact.
+- **No extra services.** No background process, database, API key or second model. One Python file and Claude Code's hooks. Nothing is sent anywhere.
 
-## Kurulum
+## Install
 
-Python 3 ve Claude Code gerekir.
+**From the Claude app:** open **Customize > Plugins** (in the desktop app: **Plugins** in the sidebar), choose **Add > Add marketplace**, enter `thehypr43/carrynote`, and install **carrynote**. Turn on **Sync automatically** to get updates. Then open a new session in the Code tab.
 
-**Windows** (PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/thehypr43/claude-hafiza/main/install.ps1 | iex
-```
-
-**macOS / Linux:**
+**From a terminal:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/thehypr43/claude-hafiza/main/install.sh | sh
+claude plugin marketplace add thehypr43/carrynote
+claude plugin install carrynote@carrynote
 ```
 
-Komut dosyaları `~/.claude/skills/` altına indirir, başka hiçbir şeye dokunmaz. Güncellemek için aynı komutu tekrar çalıştır.
+### Requirements
 
-> Windows'ta masaüstü uygulamasıyla (Code sekmesi) denendi. macOS ve Linux denenmedi.
+- Python 3 on your PATH. On Windows, install it from python.org with "Add python.exe to PATH" ticked; the Microsoft Store placeholder is not enough.
+- `bash`. It comes with Git on Windows (Git for Windows), and with macOS and Linux.
 
-## Kullanım
+Tested on Windows with the desktop app (Code tab). macOS and Linux are not tested yet.
 
-| Komut | Ne yapar |
+## Commands
+
+| Command | What it does |
 | :- | :- |
-| `/hafiza-baslat` | Bulunduğun proje klasöründe hafızayı kurar. Manuel modda başlar. |
-| `/hafiza-manuel` | O oturumda olanları hafızaya kaydeder. Oturum sonunda çağırırsın. |
-| `/hafiza-oto` | Otomatik moda geçer: model her işten sonra kaydı kendisi yazar. Hafıza kurulu değilse önce kurar. |
-| `/hafiza-kapat` | Otomatik yazmayı kapatır, manuel moda döner. `/hafiza-kapat tamamen` hafızayı o klasörde tümüyle kapatır. `hafiza/` klasörü silinmez. |
-| `/hafiza-kontrol` | Sağlık kontrolü: hangi modda, hook'lar çalışıyor mu, kaç kayıt var, sorun var mı. |
+| `/carrynote:start` | Sets up memory in the current project folder and turns Claude Code's auto memory off there. Run it again in a folder that has memory to refresh the setup; records are kept. |
+| `/carrynote:save` | Saves what happened in this session. Run it at the end of a session. Text after it steers what to save: `/carrynote:save only the camera part`. |
+| `/carrynote:off` | Turns memory off in this folder and puts the auto memory setting back. The `carrynote/` folder is kept. |
+| `/carrynote:check` | Health check: hooks, auto memory setting, files, record count, problems. |
+| `/carrynote:delete` | Permanently deletes this folder's memory. It shows what would be deleted and asks you to confirm first. |
 
-1. Claude Code'da proje klasörünü seçip bir oturum aç.
-2. `/hafiza-baslat` yaz.
-3. Bundan sonra o klasörde açtığın her yeni oturumda hafıza kendiliğinden yüklenir.
-4. Oturumun sonunda `/hafiza-manuel` yaz; model o oturumda olanları kaydeder.
+1. Open a session in your project folder.
+2. Run `/carrynote:start`.
+3. From the next session on, memory loads by itself.
+4. At the end of a session, run `/carrynote:save`.
 
-### İki mod
+If a long session gets compacted (older messages are summarized when the context fills up), early detail may not make it into the records. When that happens Claude reminds you to run `/carrynote:save`; on long work, saving once in the middle is safer.
 
-| | Manuel (varsayılan) | Otomatik |
-| :- | :- | :- |
-| Okuma | Her oturum başında, kendiliğinden | Her oturum başında, kendiliğinden |
-| Yazma | Sen `/hafiza-manuel` yazınca | Model her işten sonra kendisi |
-| Ek maliyet | Yok; sadece oturum başındaki okuma | Her işte bir kayıt yazımı |
-| Unutursan | O oturum kaydedilmez; sonraki oturum bunu söyler | Hook modeli durdurup yazdırır |
+Put `[nolog]` in a message to keep the files edited in that turn off the "not saved yet" list.
 
-Manuel modda `/hafiza-manuel`'den sonra bir şey yazarsan model onu yönlendirme olarak alır: `/hafiza-manuel sadece kamera kısmını kaydet`.
+## How it works
 
-Uzun bir oturumda eski mesajlar sıkıştırılırsa (context dolunca olur) baştaki ayrıntılar kayda tam geçmeyebilir. Sıkıştırma olduğunda model sana `/hafiza-manuel` çalıştırmanı söyler; uzun işlerde arada bir kere çağırmak daha sağlamdır.
+**Reading.** At session start a hook gives Claude the project state, your preferences, the decision titles and the list of records. Claude knows where the project stands before it answers your first message. Full records are opened only when the task touches them.
 
-Otomatik modda bir mesajın kaydedilmesini istemiyorsan mesajın içine `[nolog]` yaz.
+**Saving.** `/carrynote:save` makes Claude go over the whole session, drop what the next session does not need, split the rest by topic and write it down. It then tells you what it saved and what it left out. Claude never writes memory on its own.
 
-## Nasıl çalışır
+**Unsaved sessions.** Edited files are noted quietly. If you close a session without saving, the next one starts with "these files changed last time but were not saved".
 
-**Okuma.** Oturum başlarken bir hook, `hafiza/` içindeki durumu, tercihleri, karar başlıklarını ve kayıt listesini modele verir. Model ilk mesajına cevap vermeden önce projede nerede kalındığını bilir.
+**One record per topic.** Four different pieces of work in one session make four records. The file name gives the date and topic: `2026-10-09_login-fix.md`.
 
-**Yazma, manuel mod.** `/hafiza-manuel` yazınca model oturumun tamamına bakar, sonraki oturumun bilmesi gerekmeyen ufak işleri eler, kalanı konulara ayırıp kaydeder ve neyi kaydedip neyi dışarıda bıraktığını söyler. Çağırmadan kapatırsan, hangi dosyaların değiştiği sessizce not edildiği için sonraki oturum "geçen sefer şu dosyalar değişti ama kaydedilmedi" diye başlar.
+**Archive.** When active records pass the size budget (about 10,000 tokens by default), the oldest move to `carrynote/archive/` untouched. The newest record of each topic always stays active. The archive is not loaded; Claude searches it when needed.
 
-**Yazma, otomatik mod.** Model bir işi bitirirken o işin kaydını kendisi yazar. Unutursa hook devreye girer: dosya değiştirdiği halde kayıt yazmadan cevabı bitirmeye çalışırsa bir kere durdurulur ve yazması istenir. Yine yazmazsa bu, sonraki oturumun başında hatırlatılır.
+**Auto memory.** Claude Code's auto memory keeps its own notes outside the project, on one machine only. With both on, the same facts end up in two places and drift apart. So `/carrynote:start` writes `"autoMemoryEnabled": false` to the project's `.claude/settings.local.json`. It takes effect from the next session; in the session where you run start, Claude is told not to write auto memory. `/carrynote:off` and `/carrynote:delete` put the setting back to what it was. Your other projects keep their own setting.
 
-**Kayıtlar konu başınadır.** Bir oturumda dört farklı iş yaptırırsan dört ayrı kayıt oluşur. Dosya adı tarihi ve konuyu söyler: `2026-10-09_login-fix.md`.
-
-**Arşiv.** Aktif kayıtların toplam boyutu sınırı (varsayılan yaklaşık 10.000 token) aşınca en eski kayıtlar, içine dokunulmadan `hafiza/arsiv/` altına taşınır. Her konunun en son kaydı her zaman aktif kalır. Arşiv otomatik yüklenmez; model gerektiğinde arar.
-
-### Klasör yapısı
+### Files
 
 ```
-proje/
-├── .claude/settings.local.json   hook'lar ve hafiza/ için yazma izni
-└── hafiza/
-    ├── STATE.md         projenin şu anki durumu
-    ├── DECISIONS.md     kararlar, sebepleri, reddedilen alternatifler
-    ├── PREFERENCES.md   senin bu projedeki tercihlerin
-    ├── config.json      mod ve sınırlar
-    ├── kayitlar/        konu başına tarihli iş kayıtları
-    └── arsiv/           eski kayıtlar, aya göre
+project/
+├── .claude/settings.local.json   write permission for carrynote/, auto memory off
+└── carrynote/
+    ├── STATE.md         where the project stands now
+    ├── DECISIONS.md     decisions, why, and the rejected alternative
+    ├── PREFERENCES.md   how you want things done in this project
+    ├── config.json      limits
+    ├── records/         dated work records, one per topic
+    └── archive/         older records, by month
 ```
 
-### Bir kayıt neye benzer
+### A record
 
 ```markdown
 # 2026-10-09 - login-fix
@@ -96,34 +87,43 @@ summary: Login now survives a page refresh; token refresh is still untested.
 ## Next
 ```
 
-Notlar İngilizce tutulur (daha az token). Model her bilgiyi kaynağına göre işaretler: `[ran]` kendi çalıştırıp gördü, `[user]` sen söyledin, `[assumed]` doğrulanmadı. Biçime uymayan kayıt hook tarafından reddedilir.
+Notes are written in English (fewer tokens). Claude marks where a claim comes from: `[ran]` it ran it and saw the result, `[user]` you said so, `[assumed]` not verified. A hook rejects a record that breaks the format.
 
-## Ayarlar
+## Settings
 
-`hafiza/config.json`:
+`carrynote/config.json`:
 
-| Ayar | Varsayılan | Anlamı |
+| Setting | Default | Meaning |
 | :- | :- | :- |
-| `mode` | `manual` | `manual` ya da `auto`. Komutlar değiştirir, elle dokunmana gerek yok. |
-| `active_token_budget` | 10000 | Aktif kayıtların toplam boyut sınırı. Aşılınca en eskiler arşive gider. |
-| `chars_per_token` | 4 | Token tahmini için karakter/token oranı. |
-| `record_max_chars` | 2500 | Tek bir kaydın üst sınırı. |
-| `state_max_chars` | 3000 | `STATE.md` üst sınırı. |
-| `remind_after_prompts` | 8 | Otomatik modda, bu kadar mesajdır hafızaya yazılmadıysa modele hatırlatma yapılır. |
+| `active_token_budget` | 10000 | Size budget for active records. Above it the oldest move to the archive. |
+| `chars_per_token` | 4 | Characters per token, for the estimate. |
+| `record_max_chars` | 2500 | Largest size of one record. |
+| `state_max_chars` | 3000 | Largest size of `STATE.md`. |
 
-## Bilinen sınırlar
+Two keys are written by the commands; leave them alone: `auto_memory_before` (the auto memory setting before start, so off and delete can put it back) and `off` (set by `/carrynote:off`).
 
-- Hook kaydın **biçimini** kontrol eder, **doğruluğunu** edemez. Model yanlış bir şey yazarsa onu sen düzeltirsin.
-- Sadece modelin kendi düzenlediği dosyalar izlenir. Çalıştırdığı bir komutun değiştirdiği dosyalar ve senin elle yaptığın değişiklikler izlenmez.
-- Otomatik modda dosya değişmeyen konuşmalar (bir karar, senin söylediğin bir test sonucu) için garanti yoktur; kurala ve mesaj sayacına bağlıdır.
-- Manuel modda `/hafiza-manuel` çağrılmayan oturum kaydedilmez. Sonraki oturum sadece hangi dosyaların değiştiğini bilir, neden değiştiğini bilmez.
-- Git worktree içinde açılan oturumda yazılan hafıza, birleştirilene kadar o kopyada kalır. Hook bunu oturum başında söyler.
-- Hook'lar bu bilgisayardaki Python ve script yoluna bağlıdır. Projeyi başka bilgisayara taşırsan orada da kurup proje klasöründe `/hafiza-baslat` yaz; mevcut `hafiza/` klasörü ve modu korunur.
+## Known limits
 
-## Kaldırma
+- The hook checks a record's **format**, not whether it is **true**. If Claude writes something wrong, correct it.
+- Only files Claude edits with its own edit tools are tracked. Files changed by commands it runs, or by you, are not.
+- A session you do not save with `/carrynote:save` is not recorded. The next session knows which files changed, not why.
+- In a git worktree, memory written there stays in that copy until it is merged. The hook says so at session start.
+- The plugin's hooks run in every session but return at once in folders without carrynote.
 
-Bir projede tümüyle kapatmak için o projede `/hafiza-kapat tamamen` yaz. Sistemi bilgisayardan kaldırmak için `~/.claude/skills/` altındaki `hafiza` ile başlayan klasörleri sil.
+## Moving from hafiza
 
-## Lisans
+carrynote used to be called hafiza and was installed as personal skills (`/hafiza-baslat`, `/hafiza-manuel`, ...). To move a project over, in this order:
+
+1. Install the carrynote plugin.
+2. In each project that used hafiza, run `/carrynote:start` once. It moves `hafiza/` to `carrynote/` (`kayitlar/` to `records/`, `arsiv/` to `archive/`) without changing any record, and removes the hooks hafiza had written into `.claude/settings.local.json`.
+3. Only then delete the old skills: the folders starting with `hafiza` under `~/.claude/skills/`.
+
+Deleting the old skills first leaves hooks in your projects that point at a missing file, and Claude Code can block your messages there until you run step 2.
+
+## Remove
+
+To turn memory off in one project, run `/carrynote:off` there; `/carrynote:delete` also deletes its files. To remove the plugin, uninstall it from **Customize > Plugins** or with `claude plugin uninstall carrynote`.
+
+## License
 
 [MIT](LICENSE)

@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""hafiza - per-project memory for Claude Code.
+"""carrynote - per-project memory for Claude Code.
 
 One file, standard library only. Used two ways:
 
-  hafiza.py install|set-mode|uninstall|check|rules|brief|done [--project DIR]   run by the /hafiza-* skills
-  hafiza.py hook session-start|prompt|post-tool|stop                           run by Claude Code hooks (JSON on stdin)
+  carrynote.py install|uninstall|delete|check|rules|brief|done [--project DIR]   run by the /carrynote:* skills
+  carrynote.py hook session-start|prompt|post-tool                              run by the plugin's hooks (JSON on stdin)
 
-A project's memory runs in one of two modes, stored in hafiza/config.json:
-  manual  memory is read at session start; it is written only when the user runs /hafiza-manuel
-  auto    memory is also written by the model after every piece of work, enforced by the Stop hook
+Memory is read at every session start and written only when the user runs /carrynote:save.
 
-Nothing here is project specific. A project opts in by running `install`, which
-creates <project>/hafiza/ and registers the hooks in <project>/.claude/settings.local.json.
-Projects that never ran it are not touched.
+The plugin's hooks run in every folder but act only where <folder>/carrynote/config.json exists.
+A project opts in with `install` (/carrynote:start), which creates <project>/carrynote/, adds the
+write permission for it to <project>/.claude/settings.local.json and turns Claude Code's own auto
+memory off there, so the project has one memory, not two. Other projects are not touched.
 
 Hooks fail open: any error exits 0, so a bug here can never block a session.
 """
@@ -26,13 +25,20 @@ import sys
 import time
 from pathlib import Path
 
-MEM = "hafiza"
-RECORDS = "kayitlar"
-ARCHIVE = "arsiv"
+MEM = "carrynote"
+RECORDS = "records"
+ARCHIVE = "archive"
 STATE_DIR = ".state"
 SETTINGS = Path(".claude") / "settings.local.json"
 ALLOW_RULE = f"Edit(/{MEM}/**)"
-EDIT_TOOLS = "Edit|Write|NotebookEdit"
+AUTO_MEMORY_KEY = "autoMemoryEnabled"     # Claude Code setting; false turns its auto memory off
+AUTO_MEMORY_MARK = "auto_memory_before"   # in carrynote/config.json: what install found, so off/delete can put it back
+UNSET = "unset"
+
+# The older version of this tool was called hafiza. install moves its memory and removes its hooks.
+LEGACY_MEM = "hafiza"
+LEGACY_RENAMES = {"kayitlar": RECORDS, "arsiv": ARCHIVE}
+LEGACY_ALLOW_RULE = f"Edit(/{LEGACY_MEM}/**)"
 
 RECORD_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_([a-z0-9]+(?:-[a-z0-9]+)*)\.md$")
 REQUIRED_SECTIONS = ["Goal", "Done", "Dead ends", "Left as", "Next"]
@@ -40,11 +46,10 @@ TAG_RE = re.compile(r"\[(ran|user|assumed)\]")
 HOOK_OUTPUT_LIMIT = 9500  # Claude Code truncates hook output above 10,000 characters
 
 DEFAULTS = {
-    "active_token_budget": 10000,   # records above this move to arsiv/, oldest first
+    "active_token_budget": 10000,   # records above this move to archive/, oldest first
     "chars_per_token": 4,           # estimate; notes are English
     "record_max_chars": 2500,
     "state_max_chars": 3000,
-    "remind_after_prompts": 8,      # nudge when this many prompts pass with no memory write
 }
 
 STATE_TEMPLATE = """# State
@@ -115,14 +120,11 @@ def config(mem):
     return cfg
 
 
-def mode(mem):
-    """Installs from before modes existed have no key and stay automatic."""
-    return "manual" if load_json(mem / "config.json", {}).get("mode") == "manual" else "auto"
+def raw_config(mem):
+    return load_json(mem / "config.json", {})
 
 
-def set_mode(mem, value):
-    data = load_json(mem / "config.json", {})
-    data["mode"] = value
+def save_config(mem, data):
     write_atomic(mem / "config.json", json.dumps(data, indent=2) + "\n")
 
 
@@ -234,7 +236,7 @@ def validate_record(path, text, cfg, fresh=False, project=None):
 
 
 def archive_pass(mem, cfg):
-    """Move the oldest records to arsiv/ until the active set fits the token budget.
+    """Move the oldest records to archive/ until the active set fits the token budget.
 
     The newest record of each topic always stays. Files are moved untouched.
     Returns (moved names, estimated active tokens, still over budget).
@@ -277,7 +279,7 @@ def session_key(payload):
 
 class SessionState:
     """dirty: files edited and not yet covered by a record.
-    unlogged: files the Stop hook gave up on; reported at the next session start."""
+    unlogged: files left over from an earlier version's Stop hook; reported at the next session start."""
 
     def __init__(self, mem, payload):
         self.path = mem / STATE_DIR / f"{session_key(payload)}.json"
@@ -342,16 +344,17 @@ def collect_debt(mem, own_key):
 
 def reading_rules():
     return f"""## How to use this memory
-You have not seen earlier sessions in this folder. hafiza/ is how you know what happened, and how the next session will know what you did.
+You have not seen earlier sessions in this folder. carrynote/ is how you know what happened, and how the next session will know what you did.
 
 Reading
 - Memory is a hint, the code is the truth. If they disagree, trust the code and correct the memory.
-- Records are listed below, not loaded. Open one when the task touches its topic; older ones are under hafiza/{ARCHIVE}/ (search by file name or keyword).
-- Read hafiza/DECISIONS.md before reopening a question that looks settled."""
+- Records are listed below, not loaded. Open one when the task touches its topic; older ones are under {MEM}/{ARCHIVE}/ (search by file name or keyword).
+- Read carrynote/DECISIONS.md before reopening a question that looks settled.
+- carrynote/ is this project's only memory. Do not save Claude Code auto memory notes for this project, even if auto memory is on in this session."""
 
 
 def record_rules(cfg):
-    return f"""- One record per topic per day: hafiza/{RECORDS}/YYYY-MM-DD_topic-slug.md. If today's record for that topic exists, update it; otherwise create it. Separate topics in one session get separate records. Reuse a topic slug from the list below when one fits.
+    return f"""- One record per topic per day: {MEM}/{RECORDS}/YYYY-MM-DD_topic-slug.md. If today's record for that topic exists, update it; otherwise create it. Separate topics in one session get separate records. Reuse a topic slug from the list below when one fits.
 - Record layout (all headings required; write "None." under one that does not apply):
   # YYYY-MM-DD - topic-slug
   summary: one line, under 200 chars
@@ -363,28 +366,32 @@ def record_rules(cfg):
   ## Next        the concrete next step
 - Write what the code and git cannot show: why, what failed, what is unverified. Do not narrate steps, restate a diff, or describe what a reader sees by opening the file (signatures, names, formatting).
 - Size the record to what is non-obvious. A small change with no surprises is the summary plus a few lines, and "None." is a complete answer under a heading. A record longer than the change it describes is too long.
-- Each fact lives in one place. A preference goes only in hafiza/PREFERENCES.md, a decision only in hafiza/DECISIONS.md, the detail of a piece of work only in its record. hafiza/STATE.md is the map: a line or two per area saying where it stands, with no test output and no detail a record already holds.
+- Each fact lives in one place. A preference goes only in carrynote/PREFERENCES.md, a decision only in carrynote/DECISIONS.md, the detail of a piece of work only in its record. carrynote/STATE.md is the map: a line or two per area saying where it stands, with no test output and no detail a record already holds.
 - Write for a reader who saw none of this conversation: paths relative to the project root, absolute dates, no "the above".
 - Tag by source where the source matters (results, current state, constraints): [ran] you ran it and saw the result, [user] the user told you, [assumed] not verified. Do not tag every line. Numbers carry units and conditions. Changed settings show old -> new.
-- Update hafiza/STATE.md, DECISIONS.md (decision, why, rejected alternative) and PREFERENCES.md only when what they hold actually changed. In STATE.md edit just the section that changed and keep the file under {cfg['state_max_chars']} chars.
-- If the same kind of data keeps coming (for example test results), give it its own file in hafiza/ and list it under "Other files" in STATE.md.
+- Update carrynote/STATE.md, DECISIONS.md (decision, why, rejected alternative) and PREFERENCES.md only when what they hold actually changed. In STATE.md edit just the section that changed and keep the file under {cfg['state_max_chars']} chars.
+- If the same kind of data keeps coming (for example test results), give it its own file in carrynote/ and list it under "Other files" in STATE.md.
 - Notes are written in English. Keep a record under {cfg['record_max_chars']} chars."""
 
 
-def rules_text(cfg, auto=True):
-    if not auto:
-        return reading_rules() + f"""
+def rules_text():
+    return reading_rules() + f"""
 
 Writing
-- This memory is in manual mode. Do not write to hafiza/ on your own, and do not bring memory up in your replies.
-- The user saves a session by running /hafiza-manuel.
-- If the user asks you directly to save something, get the record format first by running: "{python_path()}" "{script_path()}" rules"""
-    return reading_rules() + """
+- Do not write to carrynote/ on your own, and do not bring memory up in your replies.
+- The user saves a session by running /carrynote:save.
+- If the user asks you directly to save something, get the record format first by running this with the Bash tool: "{python_path()}" "{script_path()}" rules"""
 
-Writing - before you end any turn in which you changed files, or learned something worth keeping (a decision, a result the user reported, an approach that failed):
-""" + record_rules(cfg) + """
-- When you wrote memory this turn, end your reply with one short line, in the user's language, saying what you saved. When you wrote none, do not mention memory at all.
-- If the user's message contains [nolog], write no memory for that turn."""
+
+def writing_rules_text(mem, cfg):
+    """Printed by `rules`: the record format, for a save the user asked for in words."""
+    topics = sorted({topic for _, topic, _ in records(mem)})
+    return f"""[carrynote] Record format. Today is {today():%Y-%m-%d (%A)}.
+
+{record_rules(cfg)}
+- After writing, tell the user in one short line, in their language, what you saved.
+
+Topic slugs in use: {', '.join(topics) if topics else '(none yet)'}"""
 
 
 def session_start_text(project, mem, payload):
@@ -393,22 +400,15 @@ def session_start_text(project, mem, payload):
     debt = collect_debt(mem, session_key(payload))
     recs = records(mem)
 
-    auto = mode(mem) == "auto"
-    head = [f"[hafiza] Project memory is active in this folder ({'automatic' if auto else 'manual'} mode). "
-            f"Today is {today():%Y-%m-%d (%A)}."]
+    head = [f"[carrynote] Project memory is active in this folder. Today is {today():%Y-%m-%d (%A)}."]
     if payload.get("source") == "compact":
-        head.append("The conversation was just compacted; memory is reloaded below.")
-        if not auto:
-            head.append("This session has not been saved in full. In your next reply tell the user, in one line, "
-                        "to run /hafiza-manuel now, before more detail is lost.")
+        head.append("The conversation was just compacted; memory is reloaded below. "
+                    "This session has not been saved in full. In your next reply tell the user, in one line, "
+                    "to run /carrynote:save now, before more detail is lost.")
 
     warnings = []
-    if debt and auto:
-        warnings.append("An earlier session edited these files without writing a record: "
-                        + ", ".join(debt[:15])
-                        + ". Inspect them and write the missing record before starting new work.")
-    elif debt:
-        warnings.append("An earlier session changed these files and was closed without /hafiza-manuel, so its work "
+    if debt:
+        warnings.append("An earlier session changed these files and was closed without /carrynote:save, so its work "
                         "is not in memory: " + ", ".join(debt[:15])
                         + ". Say so in your first reply and offer to write the missing record from what the files show.")
     if (project / ".git").is_file():
@@ -416,10 +416,10 @@ def session_start_text(project, mem, payload):
                         "tell the user.")
     if over:
         warnings.append(f"Active records are about {tokens} tokens, over the {cfg['active_token_budget']} budget, "
-                        "and only the newest record of each topic is left. Tell the user to run /hafiza-kontrol.")
+                        "and only the newest record of each topic is left. Tell the user to run /carrynote:check.")
     state_raw = read_text(mem / "STATE.md")
     if len(state_raw) > cfg["state_max_chars"]:
-        warnings.append(f"hafiza/STATE.md is {len(state_raw)} chars, over the {cfg['state_max_chars']} limit. "
+        warnings.append(f"carrynote/STATE.md is {len(state_raw)} chars, over the {cfg['state_max_chars']} limit. "
                         "Trim outdated parts this session.")
 
     def block(title, path):
@@ -427,10 +427,10 @@ def session_start_text(project, mem, payload):
         body = re.sub(r"^# .*\n?", "", body, count=1).strip()
         # Headings with nothing under them are template leftovers; do not spend context on them.
         body = re.sub(r"^##[^\n]*\n(?:\s*\n)*(?=##|\Z)", "", body + "\n", flags=re.M).strip()
-        return f"## {title} (hafiza/{path})\n" + (body if has_content(body) else "(empty - nothing recorded yet)")
+        return f"## {title} (carrynote/{path})\n" + (body if has_content(body) else "(empty - nothing recorded yet)")
 
     decisions = [h for h in re.findall(r"^##\s+(.+?)\s*$", strip_comments(read_text(mem / "DECISIONS.md")), flags=re.M)]
-    decisions_block = "## DECISIONS (titles only; full text in hafiza/DECISIONS.md)\n" + (
+    decisions_block = "## DECISIONS (titles only; full text in carrynote/DECISIONS.md)\n" + (
         "\n".join(f"- {d}" for d in decisions) if decisions else "(none yet)")
 
     lines = [f"- {path.name} - {summary_of(read_text(path)) or '(no summary)'}" for _, _, path in reversed(recs)]
@@ -440,20 +440,20 @@ def session_start_text(project, mem, payload):
         tail.append("Topic slugs in use: " + ", ".join(topics))
     archived = archive_count(mem)
     if archived:
-        tail.append(f"Archive: {archived} older records under hafiza/{ARCHIVE}/.")
+        tail.append(f"Archive: {archived} older records under {MEM}/{ARCHIVE}/.")
     if moved:
         tail.append(f"Moved to archive just now: {', '.join(moved)}")
 
     fixed = [
         "\n".join(head),
         "## WARNINGS\n" + "\n".join(f"- {w}" for w in warnings) if warnings else "",
-        rules_text(cfg, auto),
+        rules_text(),
         block("STATE", "STATE.md"),
         block("PREFERENCES", "PREFERENCES.md"),
         decisions_block,
     ]
     fixed_text = "\n\n".join(part for part in fixed if part)
-    records_head = f"## RECORDS (hafiza/{RECORDS}/, newest first)"
+    records_head = f"## RECORDS ({MEM}/{RECORDS}/, newest first)"
     room = HOOK_OUTPUT_LIMIT - len(fixed_text) - len(records_head) - sum(len(t) + 1 for t in tail) - 80
     shown = []
     for line in lines:
@@ -462,25 +462,12 @@ def session_start_text(project, mem, payload):
         shown.append(line)
         room -= len(line) + 1
     if len(shown) < len(lines):
-        tail.insert(0, f"({len(lines) - len(shown)} more records not listed; list hafiza/{RECORDS}/ to see them)")
+        tail.insert(0, f"({len(lines) - len(shown)} more records not listed; list {MEM}/{RECORDS}/ to see them)")
     records_text = "\n".join([records_head] + (shown or ["(none yet)"]) + tail)
     return (fixed_text + "\n\n" + records_text)[:HOOK_OUTPUT_LIMIT]
 
 
 # ---------------------------------------------------------------- hooks
-
-def find_project(payload):
-    """The project root is the nearest folder, from cwd upward, that holds hafiza/config.json."""
-    starts = [os.environ.get("CLAUDE_PROJECT_DIR"), payload.get("cwd"), os.getcwd()]
-    for start in starts:
-        if not start:
-            continue
-        here = Path(start)
-        for folder in [here, *here.parents]:
-            if (folder / MEM / "config.json").is_file():
-                return folder
-    return None
-
 
 def relative(project, file_path):
     try:
@@ -498,20 +485,10 @@ def hook_session_start(project, mem, payload):
 
 
 def hook_prompt(project, mem, payload):
-    cfg = config(mem)
+    """A message containing [nolog] keeps the files edited in that turn off the unsaved-files list."""
     prompt = str(payload.get("prompt") or "")
-    remind = 0
     with SessionState(mem, payload) as state:
         state["nolog"] = "[nolog]" in prompt.lower()
-        state["blocked"] = False
-        state["prompts"] = int(state.get("prompts") or 0) + 1
-        if mode(mem) == "auto" and state["prompts"] >= cfg["remind_after_prompts"] and not state["nolog"]:
-            remind = state["prompts"]
-            state["prompts"] = 0
-    if remind:
-        out(f"[hafiza] {remind} messages since the last memory write. If something worth keeping came up "
-            "(a decision, a result the user reported, an approach that failed), record it in hafiza/ before "
-            "ending this turn. If nothing did, ignore this.")
 
 
 def hook_post_tool(project, mem, payload):
@@ -539,53 +516,53 @@ def hook_post_tool(project, mem, payload):
         problems = validate_record(path, read_text(path), cfg, fresh=True, project=project)
         if problems:
             out(json.dumps({"decision": "block", "reason": (
-                f"[hafiza] {rel} does not follow the record format. Fix it now:\n- " + "\n- ".join(problems))}))
+                f"[carrynote] {rel} does not follow the record format. Fix it now:\n- " + "\n- ".join(problems))}))
             return
     elif rel == f"{MEM}/STATE.md":
         size = len(read_text(project / rel))
         if size > cfg["state_max_chars"]:
-            feedback = (f"[hafiza] hafiza/STATE.md is now {size} chars, over the {cfg['state_max_chars']} limit. "
+            feedback = (f"[carrynote] carrynote/STATE.md is now {size} chars, over the {cfg['state_max_chars']} limit. "
                         "Remove outdated parts; the detail already lives in the records.")
-    with SessionState(mem, payload) as state:
-        state["prompts"] = 0
-        if is_record:
+    if is_record:
+        with SessionState(mem, payload) as state:
             state["dirty"] = []
             state["unlogged"] = []
     if feedback:
         out(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": feedback}}))
 
 
-def hook_stop(project, mem, payload):
-    # Manual mode never interrupts. Edited files stay marked, and a session closed
-    # without /hafiza-manuel is reported by the next session's start hook.
-    if mode(mem) != "auto":
-        return
-    reason = ""
-    with SessionState(mem, payload) as state:
-        if not state["dirty"]:
-            return
-        # Block once per user prompt. The second time through, whatever is still
-        # unlogged becomes debt for the next session instead of a loop.
-        if payload.get("stop_hook_active") or state.get("blocked"):
-            state["unlogged"] = (state["unlogged"] + [f for f in state["dirty"] if f not in state["unlogged"]])[-30:]
-            state["dirty"] = []
-            return
-        state["blocked"] = True
-        reason = (
-            "[hafiza] You changed files this turn and have not written a memory record for them: "
-            + ", ".join(state["dirty"][:15])
-            + f". Before finishing, create or update hafiza/{RECORDS}/{today()}_<topic-slug>.md in the required "
-            "format (one record per topic), and update hafiza/STATE.md if the project state changed. "
-            "If these edits are truly not worth a record, say so in one line and stop.")
-    out(json.dumps({"decision": "block", "reason": reason}))
-
-
 HOOKS = {
     "session-start": hook_session_start,
     "prompt": hook_prompt,
     "post-tool": hook_post_tool,
-    "stop": hook_stop,
 }
+
+
+def start_dirs(payload):
+    for start in (os.environ.get("CLAUDE_PROJECT_DIR"), payload.get("cwd"), os.getcwd()):
+        if start:
+            yield Path(start)
+
+
+def find_project(payload):
+    """The nearest folder, from cwd upward, that holds carrynote/config.json.
+
+    A folder turned off with /carrynote:off ends the search: its memory is not loaded.
+    """
+    for here in start_dirs(payload):
+        for folder in [here, *here.parents]:
+            if (folder / MEM / "config.json").is_file():
+                return None if raw_config(folder / MEM).get("off") else folder
+    return None
+
+
+def find_legacy(payload):
+    """A folder whose memory is still in the older hafiza/ layout, with that version's hooks active."""
+    for here in start_dirs(payload):
+        for folder in [here, *here.parents]:
+            if (folder / LEGACY_MEM / "config.json").is_file():
+                return folder if has_legacy_hooks(load_json(folder / SETTINGS, {})) else None
+    return None
 
 
 def run_hook(event):
@@ -596,6 +573,12 @@ def run_hook(event):
             payload = {}
         project = find_project(payload)
         if not project:
+            if event == "session-start":
+                legacy = find_legacy(payload)
+                if legacy:
+                    out(f"[carrynote] This folder keeps project memory from the older hafiza version in {LEGACY_MEM}/. "
+                        "In your first reply tell the user, in one line, to run /carrynote:start to move it to "
+                        f"{MEM}/; no record is lost.")
             return
         mem = project / MEM
         mark_run(mem, event)
@@ -604,7 +587,7 @@ def run_hook(event):
         pass
 
 
-# ---------------------------------------------------------------- install / uninstall / check
+# ---------------------------------------------------------------- start / off / delete / check
 
 def script_path():
     return Path(__file__).resolve().as_posix()
@@ -614,31 +597,33 @@ def python_path():
     return Path(sys.executable).as_posix()
 
 
-def hook_config():
-    def handler(event, timeout):
-        return {"type": "command", "command": python_path(), "args": [script_path(), "hook", event],
-                "timeout": timeout}
-    return {
-        "SessionStart": [{"hooks": [handler("session-start", 20)]}],
-        "UserPromptSubmit": [{"hooks": [handler("prompt", 10)]}],
-        "PostToolUse": [{"matcher": EDIT_TOOLS, "hooks": [handler("post-tool", 10)]}],
-        "Stop": [{"hooks": [handler("stop", 10)]}],
-    }
+def is_legacy_handler(handler):
+    """A hook the older hafiza version wrote into a project's settings (it ran .../hafiza.py)."""
+    if not isinstance(handler, dict):
+        return False
+    parts = [handler.get("command")] + list(handler.get("args") or [])
+    return any(str(p).replace("\\", "/").strip('"').endswith("/hafiza.py") for p in parts if p)
 
 
-def is_ours(handler):
-    args = handler.get("args") if isinstance(handler, dict) else None
-    return isinstance(args, list) and any(str(a).replace("\\", "/").endswith("/hafiza.py") for a in args)
+def has_legacy_hooks(settings):
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    return any(is_legacy_handler(h)
+               for groups in hooks.values() if isinstance(groups, list)
+               for group in groups if isinstance(group, dict)
+               for h in (group.get("hooks") or []))
 
 
 def strip_ours(settings):
+    """Remove the older version's hooks and both versions' write permission. Other settings are kept."""
     hooks = settings.get("hooks")
     if isinstance(hooks, dict):
         for event in list(hooks):
             groups = []
             for group in hooks[event] if isinstance(hooks[event], list) else []:
                 if isinstance(group, dict) and isinstance(group.get("hooks"), list):
-                    kept = [h for h in group["hooks"] if not is_ours(h)]
+                    kept = [h for h in group["hooks"] if not is_legacy_handler(h)]
                     if not kept:
                         continue
                     group = {**group, "hooks": kept}
@@ -651,7 +636,7 @@ def strip_ours(settings):
             del settings["hooks"]
     perms = settings.get("permissions")
     if isinstance(perms, dict) and isinstance(perms.get("allow"), list):
-        perms["allow"] = [r for r in perms["allow"] if r != ALLOW_RULE]
+        perms["allow"] = [r for r in perms["allow"] if r not in (ALLOW_RULE, LEGACY_ALLOW_RULE)]
         if not perms["allow"]:
             del perms["allow"]
         if not perms:
@@ -672,7 +657,68 @@ def load_settings(project):
     return data
 
 
-def cmd_install(project, force, want_mode):
+def write_settings(project, settings):
+    path = project / SETTINGS
+    if settings:
+        write_atomic(path, json.dumps(settings, indent=2) + "\n")
+    elif path.exists():
+        path.unlink()
+
+
+def turn_auto_memory_off(mem, settings):
+    """Set autoMemoryEnabled to false in the project's local settings.
+
+    The value found there the first time is kept in carrynote/config.json, so off and delete can put it back.
+    Returns True when the setting was changed, False when it was already off.
+    """
+    current = settings.get(AUTO_MEMORY_KEY, UNSET)
+    if current is False:
+        return False
+    data = raw_config(mem)
+    if AUTO_MEMORY_MARK not in data:
+        data[AUTO_MEMORY_MARK] = current
+        save_config(mem, data)
+    settings[AUTO_MEMORY_KEY] = False
+    return True
+
+
+def restore_auto_memory(mem, settings):
+    """Undo turn_auto_memory_off, if start changed the setting and it still holds the value start wrote."""
+    data = raw_config(mem)
+    if AUTO_MEMORY_MARK not in data:
+        return False
+    before = data.pop(AUTO_MEMORY_MARK)
+    save_config(mem, data)
+    if settings.get(AUTO_MEMORY_KEY, UNSET) is not False:
+        return False  # changed by hand since; leave it
+    if before == UNSET:
+        settings.pop(AUTO_MEMORY_KEY, None)
+    else:
+        settings[AUTO_MEMORY_KEY] = before
+    return True
+
+
+def migrate_legacy(project):
+    """Move memory of the older hafiza version (hafiza/, kayitlar/, arsiv/) to carrynote/. Returns a note."""
+    old, new = project / LEGACY_MEM, project / MEM
+    if not (old / "config.json").is_file():
+        return ""
+    if new.exists():
+        return (f"- {LEGACY_MEM}/ (older version) was left as is because {MEM}/ already exists; "
+                "move its records over by hand if you still need them.\n")
+    try:
+        os.replace(old, new)
+        for before, after in LEGACY_RENAMES.items():
+            if (new / before).is_dir() and not (new / after).exists():
+                os.replace(new / before, new / after)
+    except OSError as err:
+        raise SystemExit(f"FAIL: could not move {old} to {new} ({err}). Close other sessions in this folder "
+                         "and run /carrynote:start again. Nothing was deleted.")
+    return (f"- moved the older memory from {LEGACY_MEM}/ to {MEM}/ "
+            f"(kayitlar/ -> {RECORDS}/, arsiv/ -> {ARCHIVE}/); no record was changed.\n")
+
+
+def cmd_install(project, force):
     if not project.is_dir():
         raise SystemExit(f"FAIL: {project} is not a folder.")
     home = Path.home().resolve()
@@ -682,6 +728,8 @@ def cmd_install(project, force, want_mode):
     if "scratch-workspaces" in resolved.parts and not force:
         raise SystemExit("FAIL: this is a temporary session folder (no project folder was chosen), "
                          "so memory written here would be deleted with the session. Nothing was changed.")
+    settings = load_settings(project)  # fails before anything moves if the file is broken
+    migrated = migrate_legacy(project)
     mem = project / MEM
     existed = (mem / "config.json").is_file()
     for folder in (mem / RECORDS, mem / ARCHIVE, mem / STATE_DIR):
@@ -695,62 +743,58 @@ def cmd_install(project, force, want_mode):
             write_atomic(mem / name, text)
             created.append(name)
 
-    settings = strip_ours(load_settings(project))
-    hooks = settings.setdefault("hooks", {})
-    for event, groups in hook_config().items():
-        hooks.setdefault(event, []).extend(groups)
+    legacy_hooks = has_legacy_hooks(settings)
+    settings = strip_ours(settings)
     allow = settings.setdefault("permissions", {}).setdefault("allow", [])
     if ALLOW_RULE not in allow:
         allow.append(ALLOW_RULE)
-    write_atomic(project / SETTINGS, json.dumps(settings, indent=2) + "\n")
+    changed = turn_auto_memory_off(mem, settings)
+    write_settings(project, settings)
 
-    # A fresh install starts manual; an existing one keeps its mode unless one was asked for.
-    if want_mode or not existed:
-        set_mode(mem, want_mode or "manual")
-    current = mode(mem)
-    how = ("- mode: automatic. The model writes a record after every piece of work, starting in this session.\n"
-           if current == "auto" else
-           "- mode: manual. Nothing is written until the user runs /hafiza-manuel; /hafiza-oto switches to automatic.\n")
-    out(f"OK: memory is installed in {mem}\n"
+    # Keys from older versions (automatic mode) and the off switch mean nothing after start.
+    data = raw_config(mem)
+    stale = [key for key in ("mode", "remind_after_prompts", "off") if key in data]
+    if stale:
+        for key in stale:
+            data.pop(key)
+        save_config(mem, data)
+
+    auto_memory = ("turned off for this project. It takes effect from the next session; in this session, "
+                   "save nothing to auto memory." if changed else "already off for this project.")
+    out(f"OK: memory is {'on' if existed else 'installed'} in {mem}\n"
+        + migrated +
         f"- files created: {', '.join(created) if created else 'none (existing memory kept as is)'}\n"
-        f"- hooks and the write permission for {MEM}/ are in {project / SETTINGS}\n"
         f"- existing records: {len(records(mem))} active, {archive_count(mem)} archived\n"
-        + how +
-        "- memory is loaded at session start, so reading is automatic from the next session on.\n")
+        f"- the write permission for {MEM}/ is in {project / SETTINGS}\n"
+        + ("- removed the hooks the older hafiza version had written into that file; "
+           "the plugin's own hooks take over.\n" if legacy_hooks else "") +
+        f"- Claude Code auto memory ({AUTO_MEMORY_KEY}): {auto_memory}\n"
+        "- memory is read at every session start from the next session on; "
+        "nothing is written until the user runs /carrynote:save.\n")
 
 
 def require_installed(project):
     mem = project / MEM
     if not (mem / "config.json").is_file():
-        raise SystemExit(f"FAIL: memory is not installed in {project}. Run /hafiza-baslat first.")
+        raise SystemExit(f"FAIL: memory is not installed in {project}. Run /carrynote:start first.")
     return mem
 
 
-def cmd_set_mode(project, value):
-    mem = require_installed(project)
-    set_mode(mem, value)
-    if value == "manual":
-        out("OK: mode is now manual. Memory is still read at every session start; it is written only when the "
-            "user runs /hafiza-manuel. Nothing in hafiza/ was touched.\n")
-    else:
-        out("OK: mode is now automatic.\n")
-
-
 def cmd_brief(project, session):
-    """Instructions for /hafiza-manuel: save the whole session in one go."""
+    """Instructions for /carrynote:save: save the whole session in one go."""
     mem = require_installed(project)
     cfg = config(mem)
     with SessionState(mem, {"session_id": session}) as state:
         edited = sorted(set(state["dirty"] + state["unlogged"]))
     topics = sorted({topic for _, topic, _ in records(mem)})
     done_cmd = f'"{python_path()}" "{script_path()}" done --project "{project.as_posix()}" --session "{session}"'
-    out(f"""[hafiza] Save this session to memory now. Today is {today():%Y-%m-%d (%A)}.
+    out(f"""[carrynote] Save this session to memory now. Today is {today():%Y-%m-%d (%A)}.
 
 1. Go over the whole conversation and list what happened: pieces of work, decisions, results the user reported, approaches that failed, preferences the user stated.
 2. Drop what the next session does not need: trivial edits, questions that were answered and are finished, anything fully visible in the code. Saving nothing is a valid outcome.
-3. Group what is left by topic and write one record per topic in hafiza/{RECORDS}/. If today's record for a topic exists, update it instead of adding a second one.
-4. Update hafiza/STATE.md, DECISIONS.md and PREFERENCES.md where what they hold changed.
-5. Run this so the next session is not told this one went unsaved:
+3. Group what is left by topic and write one record per topic in {MEM}/{RECORDS}/. If today's record for a topic exists, update it instead of adding a second one.
+4. Update {MEM}/STATE.md, DECISIONS.md and PREFERENCES.md where what they hold changed.
+5. With the Bash tool, run this so the next session is not told this one went unsaved:
    {done_cmd}
 6. Tell the user, briefly and in their language: each record you wrote with a one-line description, which of the other files you changed, and one line listing what you left out, so they can ask for it to be added.
 
@@ -772,19 +816,54 @@ def cmd_done(project, session):
     out("OK: this session is marked as saved.\n")
 
 
-def cmd_uninstall(project):
-    path = project / SETTINGS
-    if not path.exists():
-        out(f"OK: nothing to remove, {path} does not exist. {MEM}/ was not touched.\n")
-        return
+def release_settings(project, mem):
+    """Shared by off and delete: drop the write permission and old hooks, put auto memory back."""
     settings = strip_ours(load_settings(project))
-    if settings:
-        write_atomic(path, json.dumps(settings, indent=2) + "\n")
+    restored = restore_auto_memory(mem, settings)
+    write_settings(project, settings)
+    return (f"- Claude Code auto memory ({AUTO_MEMORY_KEY}) is back to what it was before /carrynote:start.\n"
+            if restored else "")
+
+
+def cmd_uninstall(project):
+    mem = require_installed(project)
+    note = release_settings(project, mem)
+    data = raw_config(mem)
+    data["off"] = True
+    save_config(mem, data)
+    out(f"OK: memory is off in {project}. New sessions there neither read nor track it.\n"
+        + note +
+        f"- the files in {mem} were not touched; /carrynote:start turns memory back on.\n"
+        "- a session already open keeps what it loaded at its start.\n")
+
+
+def remove_tree(path):
+    def retry(func, target, _exc):
+        os.chmod(target, 0o700)  # read-only files (for example from git) block deletion on Windows
+        func(target)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
     else:
-        path.unlink()
-    out(f"OK: hooks and the {MEM}/ write permission were removed from {path}.\n"
-        f"- {project / MEM} was not touched; run /hafiza-baslat or /hafiza-oto to turn it back on.\n"
-        "- sessions already open keep their hooks until they are closed.\n")
+        shutil.rmtree(path, onerror=retry)
+
+
+def cmd_delete(project, confirmed):
+    mem = require_installed(project)
+    files = sum(1 for p in mem.rglob("*") if p.is_file())
+    summary = (f"{mem}: {len(records(mem))} active records, {archive_count(mem)} archived, "
+               f"{files} files in all, including STATE.md, DECISIONS.md and PREFERENCES.md")
+    if not confirmed:
+        out(f"CONFIRM: this would permanently delete {summary}. It cannot be undone.\n"
+            "Nothing was deleted. Ask the user to confirm in words; only then run this command again with --confirm.\n")
+        return
+    note = release_settings(project, mem)
+    try:
+        remove_tree(mem)
+    except OSError as err:
+        raise SystemExit(f"FAIL: could not delete {mem} completely ({err}). Close other sessions in this folder "
+                         "and run /carrynote:delete again. The write permission was already removed.")
+    out(f"OK: deleted {summary}.\n" + note +
+        "- /carrynote:start sets up a new, empty memory here.\n")
 
 
 def cmd_check(project):
@@ -795,30 +874,29 @@ def cmd_check(project):
         lines.append(f"{level}: {text}")
 
     if not (mem / "config.json").is_file():
-        out(f"FAIL: memory is not installed in {project} (no {MEM}/config.json). Run /hafiza-baslat first.\n")
+        if (project / LEGACY_MEM / "config.json").is_file():
+            out(f"FAIL: this folder has memory from the older hafiza version in {LEGACY_MEM}/. "
+                "Run /carrynote:start to move it; no record is lost.\n")
+        else:
+            out(f"FAIL: memory is not installed in {project} (no {MEM}/config.json). Run /carrynote:start first.\n")
         return
     cfg = config(mem)
-    report("OK", "mode is automatic: the model writes a record after every piece of work" if mode(mem) == "auto"
-           else "mode is manual: memory is written only when /hafiza-manuel is run")
+    data = raw_config(mem)
+    if data.get("off"):
+        report("WARN", "memory is turned off in this folder (/carrynote:off); /carrynote:start turns it back on")
 
     try:
         settings = load_json(project / SETTINGS, {})
-        found = {event: [h for g in groups if isinstance(g, dict) for h in g.get("hooks", []) if is_ours(h)]
-                 for event, groups in (settings.get("hooks") or {}).items() if isinstance(groups, list)}
-        for event in hook_config():
-            handlers = found.get(event) or []
-            if not handlers:
-                report("FAIL", f"{event} hook is not registered in {SETTINGS.as_posix()}")
-                continue
-            handler = handlers[0]
-            if not Path(handler["command"]).exists():
-                report("FAIL", f"{event} hook points at a missing Python: {handler['command']}")
-            elif not Path(handler["args"][0]).exists():
-                report("FAIL", f"{event} hook points at a missing script: {handler['args'][0]}")
-            elif Path(handler["args"][0]).as_posix() != script_path():
-                report("WARN", f"{event} hook uses another copy of the script: {handler['args'][0]}")
-            else:
-                report("OK", f"{event} hook registered")
+        if has_legacy_hooks(settings):
+            report("WARN", "hooks from the older hafiza version are still in "
+                           f"{SETTINGS.as_posix()}; run /carrynote:start to remove them")
+        if settings.get(AUTO_MEMORY_KEY, UNSET) is False:
+            report("OK", "Claude Code auto memory is off in this project")
+        else:
+            value = settings.get(AUTO_MEMORY_KEY, UNSET)
+            report("WARN", f"Claude Code auto memory is not turned off here ({AUTO_MEMORY_KEY} is "
+                           f"{'not set' if value == UNSET else json.dumps(value)} in {SETTINGS.as_posix()}); "
+                           "run /carrynote:start to turn it off")
         allow = (settings.get("permissions") or {}).get("allow") or []
         report("OK" if ALLOW_RULE in allow else "WARN",
                f"write permission {ALLOW_RULE} " + ("present" if ALLOW_RULE in allow else "missing: every memory write will ask"))
@@ -830,7 +908,8 @@ def cmd_check(project):
         if event in runs:
             report("OK", f"hook '{event}' last fired {runs[event]}")
         else:
-            report("WARN", f"hook '{event}' has never fired in this folder")
+            report("WARN", f"hook '{event}' has not fired in this folder yet. Normal right after /carrynote:start; "
+                           "if a new session was opened since, the plugin's hooks are not running (README: Requirements)")
 
     for name in ("STATE.md", "DECISIONS.md", "PREFERENCES.md"):
         if not (mem / name).is_file():
@@ -868,11 +947,13 @@ def cmd_check(project):
     pending = []
     for path in (mem / STATE_DIR).glob("*.json"):
         if not path.name.startswith("_"):
-            data = load_json(path, {})
-            pending += (data.get("unlogged") or []) + (data.get("dirty") or [])
+            state = load_json(path, {})
+            pending += (state.get("unlogged") or []) + (state.get("dirty") or [])
     if pending:
-        report("WARN" if mode(mem) == "auto" else "OK",
-               "edited files with no record yet: " + ", ".join(sorted(set(pending))[:15]))
+        report("OK", "edited files with no record yet (saved by the next /carrynote:save): "
+               + ", ".join(sorted(set(pending))[:15]))
+    if (project / LEGACY_MEM).is_dir():
+        report("WARN", f"an older {LEGACY_MEM}/ folder is still here next to {MEM}/; it is not read")
     if (project / ".git").is_file():
         report("WARN", "this folder is a git worktree; memory written here stays in this copy until merged")
 
@@ -880,10 +961,12 @@ def cmd_check(project):
 
 
 def main(argv):
-    if len(argv) >= 2 and argv[0] == "hook" and argv[1] in HOOKS:
-        run_hook(argv[1])
+    if argv and argv[0] == "hook":
+        # A hook must never fail a session: unknown or retired events exit 0 and print nothing.
+        if len(argv) >= 2 and argv[1] in HOOKS:
+            run_hook(argv[1])
         return 0
-    commands = ("install", "set-mode", "uninstall", "check", "rules", "brief", "done")
+    commands = ("install", "uninstall", "delete", "check", "rules", "brief", "done")
     if not argv or argv[0] not in commands:
         out(__doc__)
         return 2
@@ -892,23 +975,20 @@ def main(argv):
         return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else None
 
     project = Path(os.path.abspath(option("--project") or Path.cwd()))
-    wanted = option("--mode")
-    if wanted not in (None, "auto", "manual"):
-        raise SystemExit("FAIL: --mode must be auto or manual.")
     if argv[0] == "install":
-        cmd_install(project, "--force" in argv, wanted)
-    elif argv[0] == "set-mode":
-        cmd_set_mode(project, wanted or "manual")
+        cmd_install(project, "--force" in argv)
     elif argv[0] == "brief":
         cmd_brief(project, option("--session") or "unknown")
     elif argv[0] == "done":
         cmd_done(project, option("--session") or "unknown")
     elif argv[0] == "uninstall":
         cmd_uninstall(project)
+    elif argv[0] == "delete":
+        cmd_delete(project, "--confirm" in argv)
     elif argv[0] == "check":
         cmd_check(project)
     else:
-        out(rules_text(config(project / MEM)) + "\n")  # always the full writing rules
+        out(writing_rules_text(project / MEM, config(project / MEM)) + "\n")
     return 0
 
 

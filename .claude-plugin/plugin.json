@@ -1,0 +1,13 @@
+{
+  "name": "carrynote",
+  "version": "2.0.0",
+  "description": "Per-project memory for Claude Code. Every new session starts knowing where the last one left off: project state, decisions, preferences and dated work records, kept as plain markdown inside the project. Written only when you run /carrynote:save. Turns Claude Code's auto memory off in that project, so there is one memory, not two.",
+  "author": {
+    "name": "thehypr43",
+    "url": "https://github.com/thehypr43"
+  },
+  "homepage": "https://github.com/thehypr43/carrynote",
+  "repository": "https://github.com/thehypr43/carrynote",
+  "license": "MIT",
+  "keywords": ["memory", "project-memory", "session", "handoff", "notes"]
+}
